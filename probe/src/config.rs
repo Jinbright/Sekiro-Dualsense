@@ -67,6 +67,9 @@ pub struct Config {
     pub speaker: bool,
     pub speaker_mode: SampleMode,
     pub speaker_delay_ms: f64,
+    pub speaker_volume: f64,
+    /// Multiplies every haptic effect; the individual strengths stay as they are.
+    pub master: f64,
     pub path: PathBuf,
     seen: Option<SystemTime>,
 }
@@ -152,8 +155,24 @@ impl Effect {
 }
 
 impl Config {
+    /// companion.cfg next to the program.
+    pub fn default_path() -> PathBuf {
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("companion.cfg"))).unwrap_or_else(|| "companion.cfg".into())
+    }
+
+    fn empty(path: PathBuf) -> Config {
+        Config { effects: vec![], triggers: vec![], speaker: true, speaker_mode: SampleMode::Alternate, speaker_delay_ms: 200.0, speaker_volume: 1.0, master: 1.0, path, seen: None }
+    }
+
+    /// Settings from text, without touching any file.
+    pub fn parse(text: &str) -> Config {
+        let mut c = Config::empty(PathBuf::new());
+        c.apply(text);
+        c
+    }
+
     pub fn load() -> Config {
-        let path = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("companion.cfg"))).unwrap_or_else(|| "companion.cfg".into());
+        let path = Config::default_path();
         // New sections shipped with an update are appended; the user's own values are never changed.
         match std::fs::read_to_string(&path) {
             Ok(have) => {
@@ -163,12 +182,20 @@ impl Config {
                 }
             }
             Err(_) => {
-                let _ = std::fs::write(&path, DEFAULT);
+                // Only when there is none: a file that merely cannot be read right now is left alone.
+                if !path.exists() {
+                    let _ = std::fs::write(&path, DEFAULT);
+                }
             }
         }
-        let mut c = Config { effects: vec![], triggers: vec![], speaker: true, speaker_mode: SampleMode::Alternate, speaker_delay_ms: 200.0, path, seen: None };
+        let mut c = Config::empty(path);
         c.reload();
         c
+    }
+
+    /// Read the file again at the next `reload`, even if its time stamp did not change.
+    pub fn invalidate(&mut self) {
+        self.seen = None;
     }
 
     /// Re-read when the file changed on disk. Returns true if it was (re)applied.
@@ -186,6 +213,7 @@ impl Config {
     fn apply(&mut self, text: &str) {
         let mut effects: Vec<Effect> = vec![];
         let mut triggers: Vec<Trigger> = vec![];
+        (self.master, self.speaker_volume) = (1.0, 1.0);
         let mut section = String::new();
         for raw in text.lines() {
             // Everything after '#' is a comment; labels may be Chinese.
@@ -279,6 +307,10 @@ impl Config {
                     "kick_ms" => t.kick_ms = num.unwrap_or(150.0).clamp(0.0, 2000.0),
                     _ => {}
                 }
+            } else if section == "general" {
+                if k == "master" {
+                    self.master = num.unwrap_or(1.0).clamp(0.0, 2.0);
+                }
             } else if section == "speaker" {
                 match k {
                     "enabled" => self.speaker = v != "no",
@@ -290,7 +322,7 @@ impl Config {
                         }
                     }
                     "delay_ms" => self.speaker_delay_ms = num.unwrap_or(200.0).clamp(0.0, 1000.0),
-                    "volume" => audio::set_speaker_gain(num.unwrap_or(1.0)),
+                    "volume" => self.speaker_volume = num.unwrap_or(1.0).clamp(0.0, 3.0),
                     _ => {}
                 }
             }
@@ -325,8 +357,8 @@ mod tests {
 
     #[test]
     fn wildcard_events() {
-        let mut c = Config { effects: vec![], triggers: vec![], speaker: true, speaker_mode: SampleMode::Alternate, speaker_delay_ms: 200.0, path: "x".into(), seen: None };
-        c.apply(DEFAULT);
+        let mut c = Config::parse(DEFAULT);
+        assert_eq!((c.master, c.speaker_volume), (1.0, 1.0));
         let step = c.effects.iter().find(|e| e.label == "脚步").expect("footstep section");
         assert!(step.matches("c000002013") && step.matches("c000001030"));
         assert!(!step.matches("c000002113") && !step.matches("c000001113")); // cloth, not feet

@@ -32,7 +32,7 @@
 
 1. 从 [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases) 下载并解压，或自己编译（见[开发](docs/DEVELOPMENT.md)）得到 `dist` 文件夹。下面的 `dist` 就是解压出来的文件夹。
 2. 把 `dist\game\xinput1_3.dll` 复制到 `sekiro.exe` 所在的文件夹。
-3. 每次玩之前先运行 `dist\start.cmd`，再启动游戏。
+3. 每次玩之前先打开 `dist\Sekiro-Dualsense.exe`，再启动游戏。窗口可以最小化，关掉它触感就停了。（不想要界面就用 `dist\start.cmd`，功能相同。两个不要同时开。）
 
 **还原：** 删掉游戏文件夹里的 `xinput1_3.dll` 和 `sekiro_probe.tsv`。本项目不修改任何游戏文件。
 
@@ -40,7 +40,9 @@
 
 ## 调节
 
-第一次运行会在 `companion.exe` 旁生成 `companion.cfg`，保存后约 1 秒生效，不用重启。软件更新时只会补上新触感，不会改动你调过的数值。
+在 `Sekiro-Dualsense.exe` 的窗口里调：每种触感的开关、强度、波形，扳机的手感，扬声器，还能试震、撤销和存预设。
+
+设置都存在同一个文件 `companion.cfg` 里，也可以直接手改，窗口只会动你改过的那几行。第一次运行会在程序旁生成它，保存后约 1 秒生效，不用重启。软件更新时只会补上新触感，不会改动你调过的数值。
 
 ```ini
 [effect:弹刀]

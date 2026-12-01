@@ -26,6 +26,7 @@ New-Item -ItemType Directory -Force $out, $game, $cand, $docs | Out-Null
 $rel = Join-Path $env:CARGO_TARGET_DIR 'release'
 Copy-Item (Join-Path $rel 'probe.exe') (Join-Path $out 'companion.exe')
 Copy-Item (Join-Path $rel 'probe.exe') (Join-Path $out 'probe.exe')
+Copy-Item (Join-Path $rel 'Sekiro-Dualsense.exe') (Join-Path $out 'Sekiro-Dualsense.exe')
 Copy-Item (Join-Path $rel 'xinput1_3.dll') (Join-Path $game 'xinput1_3.dll')
 Copy-Item 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'CHANGELOG.md' $out
 Copy-Item 'docs\*.md' $docs
@@ -58,4 +59,4 @@ $tar = Join-Path $env:SystemRoot 'System32/tar.exe'
 if ($LASTEXITCODE -ne 0) { throw 'could not create the zip' }
 Write-Host "`nReady: $out"
 Write-Host "Archive: $zip"
-Write-Host "Copy game\xinput1_3.dll into the folder that contains sekiro.exe, then run start.cmd before the game."
+Write-Host "Copy game\xinput1_3.dll into the folder that contains sekiro.exe, then open Sekiro-Dualsense.exe before the game."

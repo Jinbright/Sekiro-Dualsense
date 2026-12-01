@@ -9,17 +9,110 @@ use crate::config::{Config, SampleMode, Trigger, PATTERNS};
 use crate::trigctl::{Ready, Side, TriggerCtl};
 use crate::{audio, hid, ms, qpc, qpf, trigger};
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::Arc;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::core::Result;
+use windows::core::{Error, Result};
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 pub const PORT: u16 = 47813;
 
+pub struct Options {
+    /// Where to record events and buttons.
+    pub log: Option<PathBuf>,
+    pub secs: u64,
+    /// No controller speaker, whatever the settings say.
+    pub quiet: bool,
+    /// Keep running without a controller and connect when one appears.
+    pub wait: bool,
+    /// Print progress to the console.
+    pub console: bool,
+}
+
+/// Requests from the settings window.
+pub enum Cmd {
+    /// The settings file was just written.
+    Reload,
+    /// Play one waveform now (before the master strength).
+    Play { pattern: u32, strength: f32, alternate: bool },
+    /// Play the deflect sound on the controller speaker.
+    Speaker,
+    /// Let a trigger be felt without the game for the next second.
+    TryTrigger { right: bool },
+    /// The same, and its kick.
+    Kick { right: bool },
+    Stop,
+}
+
+/// What the settings window shows.
+#[derive(Clone, Default, Debug)]
+pub struct Status {
+    pub pad: bool,
+    pub audio: bool,
+    /// Another program already listens for the game's events.
+    pub port_busy: bool,
+    /// Events or state reports arrived within the last seconds.
+    pub game: bool,
+    /// The DLL can read the game's state (known build).
+    pub state_known: bool,
+    pub in_play: bool,
+    pub ready: [Ready; 2], // [right, left]
+    pub tool: Option<i32>,
+    pub cost: Option<i32>,
+    pub emblems: Option<i32>,
+    pub samples: usize,
+    pub events: u64,
+    /// Effects that fired lately, newest last, with a running number and the time (qpc).
+    pub recent: VecDeque<(u64, i64, String)>,
+    pub stopped: bool,
+}
+
+pub struct Handle {
+    tx: Sender<Cmd>,
+    status: Arc<Mutex<Status>>,
+    th: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Handle {
+    pub fn start(opts: Options) -> Handle {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let s = status.clone();
+        let th = std::thread::Builder::new().name("engine".into()).spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine(opts, rx, &s)));
+            s.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+        });
+        Handle { tx, status, th: th.ok() }
+    }
+    pub fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+    }
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// Release the triggers and end the engine.
+    pub fn stop(&mut self) {
+        self.send(Cmd::Stop);
+        if let Some(t) = self.th.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 struct Engine {
-    stream: audio::Stream,
+    stream: Option<audio::Stream>,
     pad: Option<hid::Pad>,
+    console: bool,
+    recent: VecDeque<(u64, i64, String)>,
+    fired_count: u64,
+    buttons: Sender<(i64, u32)>,
     cfg: Config,
     last_neutral: i64,
     /// Keep reclaiming the actuators until this time (deathblow patterns are long).
@@ -74,6 +167,11 @@ impl Link {
         changed
     }
 
+    /// A number from the details, e.g. `emblems=12`.
+    fn number(&self, key: &str) -> Option<i32> {
+        self.text.split(' ').find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse().ok())
+    }
+
     /// A link that worked and then fell silent means the game closed: release the triggers.
     fn ready(&self, now: i64) -> [Ready; 2] {
         if self.at != 0 && ms(now - self.at) > LINK_LOST_MS {
@@ -107,6 +205,42 @@ fn button_names(b: u32) -> Vec<&'static str> {
 }
 
 impl Engine {
+    /// Connect whatever is not connected. Cheap when there is nothing to find.
+    fn connect(&mut self) -> (Result<()>, Result<()>) {
+        let (mut p, mut s) = (Ok(()), Ok(()));
+        if !self.pad.as_ref().is_some_and(|p| p.alive()) {
+            self.pad = None;
+            self.trig.forget();
+            let tx = self.buttons.clone();
+            match hid::Pad::watch_triggers(
+                move |b| {
+                    let _ = tx.send((qpc(), b));
+                },
+                Some(self.trig.clone()),
+            ) {
+                Ok(pad) => {
+                    self.pad = Some(pad);
+                    self.last_spk_route = 0;
+                }
+                Err(e) => p = Err(e),
+            }
+        }
+        if !self.stream.as_ref().is_some_and(|s| s.alive()) {
+            self.stream = None;
+            match audio::Stream::open(audio::Mode::SharedRawLow) {
+                Ok(x) => self.stream = Some(x),
+                Err(e) => s = Err(e),
+            }
+        }
+        (p, s)
+    }
+
+    /// Settings changed: hand them to the parts that keep their own copy.
+    fn apply_settings(&self) {
+        audio::set_speaker_gain(self.cfg.speaker_volume);
+        self.apply_triggers();
+    }
+
     /// Hand the current settings to the trigger controller.
     fn apply_triggers(&self) {
         let mut sides = [Side::default(), Side::default()]; // [right, left]
@@ -163,25 +297,53 @@ impl Engine {
     fn fire(&mut self, i: usize) {
         let e = self.cfg.effects[i].clone();
         self.fired.insert(e.label.clone(), qpc());
-        println!("  {}", e.label);
-        if e.pattern == 0 || e.strength <= 0.0 {
+        if self.console {
+            println!("  {}", e.label);
+        }
+        if e.pattern == 0 {
+            return;
+        }
+        self.fired_count += 1;
+        self.recent.push_back((self.fired_count, qpc(), e.label.clone()));
+        if self.recent.len() > 40 {
+            self.recent.pop_front();
+        }
+        if e.strength <= 0.0 {
+            return;
+        }
+        self.play(e.pattern, e.strength, e.alternate, e.priority);
+        // Without a recording there is no speaker sound: the synthesised clang is only a test tone.
+        if e.speaker && self.cfg.speaker {
+            self.play_speaker(self.cfg.speaker_delay_ms);
+        }
+    }
+
+    fn play_speaker(&mut self, delay_ms: f64) {
+        if audio::SAMPLE.get().map_or(0, |v| v.len()) > 0 {
+            let k = self.pick_sample();
+            if let Some(s) = &self.stream {
+                s.trigger_speaker_delayed(audio::P_SPK_SAMPLE + k as u32, (delay_ms * 48.0) as u32);
+            }
+        }
+    }
+
+    fn play(&mut self, pattern: u32, strength: f32, alternate: bool, priority: i32) {
+        let gain = strength * self.cfg.master as f32;
+        if gain <= 0.0 {
             return;
         }
         // Queue the audio first: the pulse only reaches the actuators ~100 ms later, so there
         // is time to take the pad out of rumble mode afterwards. Rumble mode mutes audio haptics.
-        let mut pat = e.pattern;
-        if e.alternate && pat == audio::P_STEP {
+        let mut pat = pattern;
+        if alternate && pat == audio::P_STEP {
             self.foot_left = !self.foot_left;
             pat = if self.foot_left { audio::P_STEP_L } else { audio::P_STEP_R };
         }
-        self.stream.trigger_gain(pat, e.strength);
-        self.playing = (e.priority, qpc() + (audio::duration_ms(pat) / 1000.0 * qpf()) as i64);
-        // Without a recording there is no speaker sound: the synthesised clang is only a test tone.
-        if e.speaker && self.cfg.speaker && audio::SAMPLE.get().map_or(0, |v| v.len()) > 0 {
-            let k = self.pick_sample();
-            self.stream.trigger_speaker_delayed(audio::P_SPK_SAMPLE + k as u32, (self.cfg.speaker_delay_ms * 48.0) as u32);
+        if let Some(s) = &self.stream {
+            s.trigger_gain(pat, gain);
         }
-        if (audio::P_DB_STAB..=audio::P_DB_END).contains(&e.pattern) {
+        self.playing = (priority, qpc() + (audio::duration_ms(pat) / 1000.0 * qpf()) as i64);
+        if (audio::P_DB_STAB..=audio::P_DB_END).contains(&pattern) {
             self.hold_until = qpc() + (0.7 * qpf()) as i64;
         }
         if let Some(p) = &self.pad {
@@ -217,40 +379,43 @@ impl Engine {
 }
 
 /// Load the recordings used by the speaker. Candidates 1 and 2 are the alternating pair.
+/// Looked for next to the program (and one folder up), whatever the working directory is.
 fn load_samples() {
-    let mut pool = vec![];
-    for k in 1..=5 {
-        for base in ["../assets/candidates", "assets/candidates"] {
-            if let Some(x) = crate::read_wav_mono16(&format!("{base}/deflect_{k}.wav")) {
-                pool.push(x);
-                break;
-            }
-        }
+    let mut roots: Vec<PathBuf> = vec![];
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        roots.push(d.join("assets"));
+        roots.push(d.join("..").join("assets"));
     }
+    roots.push("../assets".into());
+    roots.push("assets".into());
+    let read = |f: &str| roots.iter().find_map(|r| crate::read_wav_mono16(&r.join(f).to_string_lossy()));
+    let mut pool: Vec<Vec<f32>> = (1..=5).filter_map(|k| read(&format!("candidates/deflect_{k}.wav"))).collect();
     if pool.is_empty() {
-        for p in ["../assets/deflect.wav", "assets/deflect.wav"] {
-            if let Some(x) = crate::read_wav_mono16(p) {
-                pool.push(x);
-                break;
-            }
-        }
+        pool.extend(read("deflect.wav"));
     }
     if !pool.is_empty() {
         let _ = audio::SAMPLE.set(pool);
     }
 }
 
+/// Command line companion.
 pub fn run() -> Result<()> {
-    let path = std::env::args().nth(2).unwrap_or_else(|| "companion.tsv".into());
-    let secs: u64 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(3600);
-    let quiet = std::env::args().nth(4).as_deref() == Some("nospk");
-    load_samples();
-    let mut cfg = Config::load();
-    if quiet {
-        cfg.speaker = false;
-    }
+    let arg = |n: usize| std::env::args().nth(n);
+    let opts = Options {
+        log: Some(arg(2).unwrap_or_else(|| "companion.tsv".into()).into()),
+        secs: arg(3).and_then(|s| s.parse().ok()).unwrap_or(3600),
+        quiet: arg(4).as_deref() == Some("nospk"),
+        wait: false,
+        console: true,
+    };
+    let (_keep, rx) = std::sync::mpsc::channel();
+    engine(opts, rx, &Arc::new(Mutex::new(Status::default())))
+}
 
-    let sock = std::net::UdpSocket::bind(("127.0.0.1", PORT)).expect("UDP port in use: is another companion running?");
+type Packets = Receiver<(i64, String)>;
+
+fn listen() -> std::io::Result<Packets> {
+    let sock = std::net::UdpSocket::bind(("127.0.0.1", PORT))?;
     // Receive on a dedicated thread with a blocking, timeout-free call. Winsock warns that a receive
     // that times out may lose a datagram arriving at that moment; that is how events used to go
     // missing (3 of 25,853). The main loop only reads the queue, so slow work never blocks receiving.
@@ -269,56 +434,78 @@ pub fn run() -> Result<()> {
             }
         }
     });
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create log"));
+    Ok(net_rx)
+}
+
+fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Result<()> {
+    let say = |s: String| {
+        if opts.console {
+            println!("{s}");
+        }
+    };
+    load_samples();
+    let mut cfg = Config::load();
+    if opts.quiet {
+        cfg.speaker = false;
+    }
+    let mut net = listen();
+    if let (Err(e), false) = (&net, opts.wait) {
+        return Err(Error::new(E_FAIL, format!("UDP port {PORT} in use ({e}): is another companion running?")));
+    }
+    let mut f: Box<dyn Write> = match &opts.log {
+        Some(p) => match std::fs::File::create(p) {
+            Ok(x) => Box::new(std::io::BufWriter::new(x)),
+            Err(e) if !opts.wait => return Err(Error::new(E_FAIL, format!("cannot create {}: {e}", p.display()))),
+            Err(_) => Box::new(std::io::sink()),
+        },
+        None => Box::new(std::io::sink()),
+    };
     writeln!(f, "# companion qpf={} qpc={}", qpf(), qpc()).ok();
 
     let (tx, rx) = std::sync::mpsc::channel::<(i64, u32)>();
     let trig_ctl = Arc::new(TriggerCtl::new((2.0 * qpf()) as i64)); // re-send resting effects every 2 s
-    let pad = match hid::Pad::watch_triggers(
-        move |b| {
-            let _ = tx.send((qpc(), b));
-        },
-        Some(trig_ctl.clone()),
-    ) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            writeln!(f, "# pad unavailable: {e}").ok();
-            println!("手柄 HID 打不开：{e}");
-            None
-        }
-    };
-    let stream = match audio::Stream::open(audio::Mode::SharedRawLow) {
-        Ok(s) => s,
-        Err(e) => {
-            println!("触觉音频打不开：{e}");
-            return Err(e);
-        }
-    };
-    println!("触觉通道就绪：{}", stream.desc);
-    println!("手柄按键：{}", if pad.is_some() { "可读" } else { "不可读" });
-    println!("{}", cfg.describe());
-    if cfg.speaker && audio::SAMPLE.get().map_or(true, |v| v.is_empty()) {
-        println!("没有弹刀录音，手柄扬声器不发声。想要原声，运行 record-sound.cmd 录自己的游戏声音。");
+    let mut e = Engine { stream: None, pad: None, console: opts.console, recent: VecDeque::new(), fired_count: 0, buttons: tx, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, fired: HashMap::new(), heard: HashMap::new(), pressed: HashMap::new(), playing: (0, 0), foot_left: false, trig: trig_ctl, last_packet: 0, link: Link::default() };
+    e.apply_settings();
+    let (p, s) = e.connect();
+    if let Err(err) = p {
+        writeln!(f, "# pad unavailable: {err}").ok();
+        say(format!("手柄 HID 打不开：{err}"));
     }
-    for e in cfg.effects.iter().filter(|e| e.enabled && e.pattern != 0) {
-        let p = PATTERNS.iter().find(|p| p.1 == e.pattern).map_or("?", |p| p.0);
-        println!("  - {}  波形 {}  强度 {:.2}{}", e.label, p, e.strength, if e.speaker { "  +扬声器" } else { "" });
-    }
-    println!("设置文件：{}", cfg.path.display());
-    println!("等待游戏事件……（保持这个程序在运行）");
-    writeln!(f, "# stream {} pad {}", stream.desc, pad.is_some()).ok();
-    if cfg.speaker {
-        if let Some(p) = &pad {
-            let _ = p.speaker_on(0x64, 2);
+    if let Err(err) = s {
+        say(format!("触觉音频打不开：{err}"));
+        if !opts.wait {
+            return Err(err);
         }
     }
-    let mut e = Engine { stream, pad, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, fired: HashMap::new(), heard: HashMap::new(), pressed: HashMap::new(), playing: (0, 0), foot_left: false, trig: trig_ctl.clone(), last_packet: 0, link: Link::default() };
-    e.apply_triggers();
+    let desc = e.stream.as_ref().map_or("none".into(), |s| s.desc.clone());
+    if opts.console {
+        println!("触觉通道就绪：{desc}");
+        println!("手柄按键：{}", if e.pad.is_some() { "可读" } else { "不可读" });
+        println!("{}", e.cfg.describe());
+        if e.cfg.speaker && audio::SAMPLE.get().map_or(true, |v| v.is_empty()) {
+            println!("没有弹刀录音，手柄扬声器不发声。想要原声，运行 record-sound.cmd 录自己的游戏声音。");
+        }
+        for x in e.cfg.effects.iter().filter(|x| x.enabled && x.pattern != 0) {
+            let p = PATTERNS.iter().find(|p| p.1 == x.pattern).map_or("?", |p| p.0);
+            println!("  - {}  波形 {}  强度 {:.2}{}", x.label, p, x.strength, if x.speaker { "  +扬声器" } else { "" });
+        }
+        println!("设置文件：{}", e.cfg.path.display());
+        println!("等待游戏事件……（保持这个程序在运行）");
+    }
+    writeln!(f, "# stream {desc} pad {}", e.pad.is_some()).ok();
     let mut prev_buttons: u32 = 8;
     let (t0, mut got) = (qpc(), 0u64);
-    let (mut last_flush, mut last_cfg) = (qpc(), qpc());
-    while ms(qpc() - t0) < secs as f64 * 1000.0 {
-        if let Ok((now, line)) = net_rx.recv_timeout(Duration::from_millis(20)) {
+    let (mut last_flush, mut last_cfg, mut last_conn) = (qpc(), qpc(), qpc());
+    let mut stop = false;
+    while !stop && ms(qpc() - t0) < opts.secs as f64 * 1000.0 {
+        let packet = match &net {
+            Ok(n) => n.recv_timeout(Duration::from_millis(20)).ok(),
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            }
+        };
+        if let Some((now, line)) = packet {
             let mut p = line.split('\t');
             let kind = p.next();
             if kind == Some("M") {
@@ -331,7 +518,7 @@ pub fn run() -> Result<()> {
                     e.last_packet = now;
                 }
                 if first {
-                    println!("{}", if e.link.at != 0 { "已读到游戏状态：扳机只在能用时有阻力" } else { "这个游戏版本读不到状态：扳机一直有阻力" });
+                    say((if e.link.at != 0 { "已读到游戏状态：扳机只在能用时有阻力" } else { "这个游戏版本读不到状态：扳机一直有阻力" }).into());
                 }
             } else if kind == Some("S") {
                 let (t, name) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
@@ -340,9 +527,31 @@ pub fn run() -> Result<()> {
                 let label = e.on_event(name).unwrap_or_default();
                 got += 1;
                 if got == 1 {
-                    println!("已收到第一个游戏事件：{name}");
+                    say(format!("已收到第一个游戏事件：{name}"));
                 }
                 writeln!(f, "{now}\tS\t{name}\t{:.2}\t{label}\t{:.2}", ms(now - sent), p.next().unwrap_or("0").parse::<f64>().unwrap_or(0.0)).ok();
+            }
+        }
+        while let Ok(c) = cmds.try_recv() {
+            match c {
+                Cmd::Reload => {
+                    e.cfg.invalidate();
+                    last_cfg = 0;
+                }
+                Cmd::Play { pattern, strength, alternate } => {
+                    writeln!(f, "{}\tPLAY\t{pattern}\t{strength:.2}", qpc()).ok();
+                    e.play(pattern, strength, alternate, 9);
+                }
+                Cmd::Speaker => e.play_speaker(0.0),
+                Cmd::TryTrigger { right } => e.trig.try_until(right, qpc() + qpf() as i64),
+                Cmd::Kick { right } => {
+                    e.trig.try_until(right, qpc() + qpf() as i64);
+                    for t in e.cfg.triggers.clone().iter().filter(|t| t.right == right) {
+                        let b = trigger::build(&t.kick_mode, t.start, t.end, t.kick_strength, t.kick_freq);
+                        e.trig.kick(right, b, qpc() + (t.kick_ms / 1000.0 * qpf()) as i64);
+                    }
+                }
+                Cmd::Stop => stop = true,
             }
         }
         if qpc() < e.hold_until && ms(qpc() - e.last_neutral) > 40.0 {
@@ -360,13 +569,27 @@ pub fn run() -> Result<()> {
         }
         if ms(qpc() - last_cfg) > 1000.0 {
             if e.cfg.reload() {
-                e.apply_triggers();
-                if quiet {
+                if opts.quiet {
                     e.cfg.speaker = false;
                 }
-                println!("已应用新设置：{}", e.cfg.describe());
+                e.apply_settings();
+                say(format!("已应用新设置：{}", e.cfg.describe()));
             }
             last_cfg = qpc();
+        }
+        if ms(qpc() - last_conn) > 1000.0 {
+            let had = (e.pad.is_some(), e.stream.is_some());
+            if opts.wait {
+                let _ = e.connect();
+            }
+            let has = (e.pad.is_some(), e.stream.is_some());
+            if had != has {
+                writeln!(f, "# controller pad={} audio={}", has.0, has.1).ok();
+            }
+            if net.is_err() {
+                net = listen();
+            }
+            last_conn = qpc();
         }
         e.service_triggers();
         while let Ok((t, b)) = rx.try_recv() {
@@ -377,13 +600,38 @@ pub fn run() -> Result<()> {
             prev_buttons = b;
             writeln!(f, "{t}\tBTN\t{b:06X}\t\t\t").ok();
         }
+        if let Ok(mut s) = status.try_lock() {
+            let now = qpc();
+            s.pad = e.pad.as_ref().is_some_and(|p| p.alive());
+            s.audio = e.stream.as_ref().is_some_and(|s| s.alive());
+            s.port_busy = net.is_err();
+            s.game = e.last_packet != 0 && ms(now - e.last_packet) < 5000.0;
+            s.state_known = e.link.at != 0 && ms(now - e.link.at) < LINK_LOST_MS;
+            s.in_play = s.state_known && e.link.text.starts_with("play");
+            s.ready = e.link.ready(now);
+            (s.tool, s.cost, s.emblems) = (e.link.number("tool="), e.link.number("cost="), e.link.number("emblems="));
+            s.samples = audio::SAMPLE.get().map_or(0, |v| v.len());
+            s.events = got;
+            if s.recent.back().map(|r| r.0) != e.recent.back().map(|r| r.0) {
+                s.recent = e.recent.clone();
+            }
+        }
         if ms(qpc() - last_flush) > 500.0 {
             let _ = f.flush();
             last_flush = qpc();
         }
     }
     let _ = f.flush();
-    println!("结束，共收到 {got} 个事件");
+    // Leave the controller as it was found. The report loop may still be about to write, so it is
+    // told first, and the last word is ours.
+    e.trig.game_active.store(false, SeqCst);
+    e.trig.try_until(true, 0);
+    e.trig.try_until(false, 0);
+    std::thread::sleep(Duration::from_millis(40));
+    if let Some(p) = &e.pad {
+        let _ = p.write_triggers(Some(trigger::OFF), Some(trigger::OFF));
+    }
+    say(format!("结束，共收到 {got} 个事件"));
     Ok(())
 }
 
@@ -436,6 +684,10 @@ mod tests {
         assert!(take(&mut l, "play\t?\t1\t", 101 * sec));
         assert_eq!(l.ready(102 * sec), [Ready::Yes, Ready::Unknown]);
         assert_eq!(l.ready(103 * sec), [Ready::No; 2], "silence: the game closed");
+        take(&mut l, "play\t1\t1\ttool=70000 cost=1 emblems=12 slot=290 handle=b00003e8", 103 * sec);
+        assert_eq!((l.number("tool="), l.number("cost="), l.number("emblems=")), (Some(70000), Some(1), Some(12)));
+        take(&mut l, "play\t1\t?\ttool=? cost=? emblems=?", 103 * sec);
+        assert_eq!(l.number("emblems="), None);
         take(&mut l, "idle\t0\t0\t", 104 * sec);
         assert_eq!(l.ready(104 * sec), [Ready::No; 2]);
         take(&mut l, "off\t?\t?\t", 105 * sec);

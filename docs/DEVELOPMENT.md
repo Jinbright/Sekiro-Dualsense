@@ -9,7 +9,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 会编译、跑单元测试，并把成品放进 `dist\`。`link.exe` 有 260 字符路径限制，所以脚本默认把编译目录放在
-`%TEMP%\sds-build`；也可以自己设 `CARGO_TARGET_DIR` 到一个短路径。首次编译需要联网下载 `windows` crate。
+`%TEMP%\sds-build`；也可以自己设 `CARGO_TARGET_DIR` 到一个短路径。首次编译需要联网下载依赖（`windows`，以及界面用的 `eframe` / `egui`）。
 
 ## 结构
 
@@ -17,7 +17,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 |---|---|
 | `logger/` | `xinput1_3.dll` 代理：只挂 `fmod_event64.dll` 的三个导出函数（按字节校验，不匹配就不挂），把音效名经本机 UDP 47813 发出去 |
 | `probe/` | 伴随程序和诊断工具（同一个程序，`companion.exe serve` 是伴随程序） |
+| `ui/` | 调节界面 `Sekiro-Dualsense.exe`（egui）。伴随程序在它自己的线程里跑，界面卡住不影响触感 |
 | `selftest/` | 离线自检：在独立进程里加载游戏自己的 FMOD 和我们的 DLL，确认挂钩不改变返回值 |
+
+`probe` 同时是库（`lib.rs`），界面直接用它：`serve::Handle` 启动 / 停止引擎、发试震等命令、取状态；`cfgfile.rs` 改
+`companion.cfg` 时只动那一个值（保留注释、手改内容，原子替换，可撤销）；`preset.rs` 预设。
 
 `probe/src` 里：`serve.rs` 主循环、`config.rs` 设置与判据、`audio.rs` 波形合成与 WASAPI 输出、`hid.rs` 手柄
 读写、`trigger.rs` / `trigctl.rs` 自适应扳机、`record.rs` 录制游戏声音、`latdiag.rs` 延迟拆分。
@@ -59,6 +63,5 @@ Windows 音频路径里。不同电脑、不同音效软件差异会很大，欢
 ## 还没做
 
 - 蓝牙、左右方位、地面材质区分
-- 调节界面
-- 读内存的方案（能判断能不能钩、有没有手里剑、架势）
+- 用读内存做更多触感（受击、异常状态、架势等，地址见 [MEMORY.md](MEMORY.md)）
 - 自动启动

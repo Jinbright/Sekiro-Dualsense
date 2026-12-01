@@ -51,6 +51,8 @@ struct State {
     current: [Option<Block>; 2],
     sent_at: [i64; 2],
     ready: [Ready; 2],
+    /// Until then the trigger behaves as if the game were running and the action possible.
+    try_until: [i64; 2],
 }
 
 pub struct TriggerCtl {
@@ -68,6 +70,17 @@ impl TriggerCtl {
 
     pub fn configure(&self, right: Side, left: Side) {
         self.st.lock().unwrap().sides = [right, left];
+    }
+
+    /// Let the player feel the settings without the game. Kicks count too.
+    pub fn try_until(&self, right: bool, until: i64) {
+        self.st.lock().unwrap().try_until[if right { 0 } else { 1 }] = until;
+    }
+
+    /// The pad was (re)connected: whatever we sent before is not there any more.
+    pub fn forget(&self) {
+        let mut s = self.st.lock().unwrap();
+        s.current = [None; 2];
     }
 
     /// [right, left]
@@ -95,7 +108,8 @@ impl TriggerCtl {
                     s.kick[i] = None;
                 }
             }
-            let want = if !active || !cfg.enabled {
+            let trying = now < s.try_until[i];
+            let want = if !(active || trying) || !cfg.enabled {
                 OFF
             } else if let Some((b, _)) = s.kick[i] {
                 b
@@ -103,7 +117,7 @@ impl TriggerCtl {
                 match cfg.when {
                     When::Always => cfg.base,
                     When::Pulled if s.pulled[i] => cfg.base,
-                    When::Ready if s.ready[i] != Ready::No => cfg.base,
+                    When::Ready if trying || s.ready[i] != Ready::No => cfg.base,
                     _ => OFF,
                 }
             };
@@ -214,6 +228,23 @@ mod tests {
         c.kick(true, k, 100);
         assert_eq!(c.update([0, 0], 10)[0], Some(k));
         assert_eq!(c.update([0, 0], 100)[0], Some(OFF));
+    }
+
+    #[test]
+    fn trying_out_works_without_the_game_and_ends_by_itself() {
+        let c = ctl(When::Ready);
+        c.game_active.store(false, SeqCst);
+        c.set_ready([Ready::No, Ready::No]);
+        assert_eq!(c.update([0, 0], 0), [Some(OFF), Some(OFF)]);
+        c.try_until(false, 100);
+        assert_eq!(c.update([0, 0], 10), [None, Some(weapon(2, 6, 4))]);
+        let k = vibration(2, 5, 40);
+        c.kick(false, k, 50);
+        assert_eq!(c.update([0, 0], 20), [None, Some(k)]);
+        assert_eq!(c.update([0, 0], 60), [None, Some(weapon(2, 6, 4))]);
+        assert_eq!(c.update([0, 0], 100), [None, Some(OFF)]);
+        c.forget();
+        assert_eq!(c.update([0, 0], 101), [Some(OFF), Some(OFF)], "a reconnected pad is told again");
     }
 
     #[test]

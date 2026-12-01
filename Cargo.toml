@@ -1,5 +1,5 @@
 [workspace]
-members = ["probe", "logger", "selftest"]
+members = ["probe", "logger", "selftest", "ui"]
 resolver = "2"
 
 [profile.release]

@@ -14,7 +14,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
 
 fn find_path() -> Result<Option<String>> {
@@ -293,6 +293,23 @@ impl Reader {
 pub struct Pad {
     h: isize,
     out_len: usize,
+    alive: Arc<AtomicBool>,
+    th: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Pad {
+    fn drop(&mut self) {
+        self.alive.store(false, SeqCst);
+        let h = HANDLE(self.h as *mut _);
+        unsafe {
+            // The reader is usually waiting for a report: wake it up, then the handle is ours alone.
+            let _ = CancelIoEx(h, None);
+            if let Some(t) = self.th.take() {
+                let _ = t.join();
+            }
+            let _ = CloseHandle(h);
+        }
+    }
 }
 
 impl Pad {
@@ -308,7 +325,9 @@ impl Pad {
         let olen = caps(h).OutputReportByteLength as usize;
         let c = caps(h);
         let (hv, len) = (h.0 as isize, c.InputReportByteLength as usize);
-        std::thread::spawn(move || unsafe {
+        let alive = Arc::new(AtomicBool::new(true));
+        let a = alive.clone();
+        let th = std::thread::spawn(move || unsafe {
             let h = HANDLE(hv as *mut _);
             let ev = match CreateEventW(None, true, false, None) {
                 Ok(e) => e,
@@ -316,7 +335,7 @@ impl Pad {
             };
             let mut r = vec![0u8; len.max(16)];
             let mut last = u32::MAX;
-            loop {
+            while a.load(SeqCst) {
                 let _ = ResetEvent(ev);
                 let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
                 let res = ReadFile(h, Some(&mut r), None, Some(&mut ov));
@@ -340,8 +359,14 @@ impl Pad {
                 }
             }
             let _ = CloseHandle(ev);
+            a.store(false, SeqCst);
         });
-        Ok(Pad { h: h.0 as isize, out_len: c.OutputReportByteLength as usize })
+        Ok(Pad { h: h.0 as isize, out_len: c.OutputReportByteLength as usize, alive, th: Some(th) })
+    }
+
+    /// False once the controller has gone away.
+    pub fn alive(&self) -> bool {
+        self.alive.load(SeqCst)
     }
 
     /// Adaptive trigger blocks (11 bytes each). `None` leaves that trigger as it is. Does not touch

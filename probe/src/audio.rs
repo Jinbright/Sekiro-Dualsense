@@ -314,6 +314,7 @@ pub struct Stream {
     pub glitches: Arc<AtomicU32>,
     pub desc: String,
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     th: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -324,21 +325,27 @@ impl Stream {
         let pick = Arc::new(AtomicI64::new(0));
         let gl = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel();
-        let (c, k, p, g, s) = (cmd.clone(), spk.clone(), pick.clone(), gl.clone(), stop.clone());
+        let (c, k, p, g, s, a) = (cmd.clone(), spk.clone(), pick.clone(), gl.clone(), stop.clone(), alive.clone());
         let th = std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             if let Err(e) = run(mode, &tx, &c, &k, &p, &g, &s) {
                 let _ = tx.send(Err(e));
             }
+            a.store(false, SeqCst);
         });
         match rx.recv().unwrap_or_else(|_| Err(Error::new(E_FAIL, "audio thread died"))) {
-            Ok(desc) => Ok(Self { cmd, spk, pickup_qpc: pick, glitches: gl, desc, stop, th: Some(th) }),
+            Ok(desc) => Ok(Self { cmd, spk, pickup_qpc: pick, glitches: gl, desc, stop, alive, th: Some(th) }),
             Err(e) => {
                 let _ = th.join();
                 Err(e)
             }
         }
+    }
+    /// False once the endpoint has gone away (unplugged, disabled); open a new stream then.
+    pub fn alive(&self) -> bool {
+        self.alive.load(SeqCst)
     }
     pub fn trigger(&self, p: u32) {
         self.trigger_gain(p, 1.0);
@@ -498,6 +505,8 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, sp
     let mut last = qpc();
     while !stop.load(SeqCst) {
         if WaitForSingleObject(ev, 500) != WAIT_OBJECT_0 {
+            // An unplugged device stops signalling; asking it something tells the difference.
+            client.GetCurrentPadding()?;
             continue;
         }
         let now = qpc();
