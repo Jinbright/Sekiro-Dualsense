@@ -1,0 +1,31 @@
+# Build output
+/target/
+/dist/
+*.pdb
+
+# Machine-specific Cargo settings (short target dir, offline mode)
+/.cargo/
+
+# Local binaries and settings
+/bin/
+
+# Never publish: recordings of game audio and play-session logs
+/logs/
+/assets/**/*.wav
+*.wav
+*.tsv
+*.qpc.tsv
+*.out
+
+# User-tuned settings (the defaults live in probe/src/default.cfg)
+companion.cfg
+companion.cfg.*
+
+# Editor and OS noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Release archives
+*.zip

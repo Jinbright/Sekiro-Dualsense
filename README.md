@@ -1,0 +1,97 @@
+# sekiro-dualsense
+
+给《只狼：影逝二度》（PC）加上 PS5 DualSense 的**触觉反馈、自适应扳机和手柄扬声器音效**。
+*English summary below.*
+
+> 非官方、粉丝制作的 mod，与 FromSoftware、Activision、Sony 没有任何关系，相关商标归各自所有者。
+> 本仓库**不包含任何游戏文件或游戏音频**。
+
+**状态：v0.1.0，早期版本。** 目前只在一台电脑、一只手柄、游戏 1.06 上测试过，欢迎一起完善。
+
+## 功能
+
+19 种触感（每种强度、开关、波形都能单独调）：
+
+| 类别 | 触感 |
+|---|---|
+| 战斗 | 弹刀、格挡、砍中、看破、忍杀（刺入 / 拔刀 / 终结）、闪避 |
+| 工具 | 钩绳（发射 / 到位）、手里剑（起手 / 射出，含陶片等投掷物） |
+| 道具 | 葫芦 / 灭火粉、药丸、月影糖、通用"使用道具"轻点击 |
+| 移动 | 跳跃、落地、脚步（左右交替，不区分真实左右脚） |
+
+另外还有：L2 / R2 自适应扳机（常驻阻力，钩绳发射、手里剑射出时短促反馈）；弹刀时手柄扬声器播放音效（可自己录一段原声替换，见下文）。
+
+## 需要
+
+- Windows 10 / 11，64 位
+- 只狼 PC 版 **1.06**（`sekiro.exe` 文件版本 1.6.0.0）
+- DualSense，**USB 有线连接**（蓝牙未支持）
+- Steam Input 保持默认即可；**不要同时开 DSX**
+
+## 安装
+
+1. 自己编译（见[开发](docs/DEVELOPMENT.md)），得到 `dist` 文件夹。
+2. 把 `dist\game\xinput1_3.dll` 复制到 `sekiro.exe` 所在的文件夹。
+3. 每次玩之前先运行 `dist\start.cmd`，再启动游戏。
+
+**还原：** 删掉游戏文件夹里的 `xinput1_3.dll` 和 `sekiro_probe.tsv`。本项目不修改任何游戏文件。
+
+如果退出游戏后扳机还有阻力，运行 `probe.exe triggers off`。
+
+## 调节
+
+第一次运行会在 `companion.exe` 旁生成 `companion.cfg`，保存后约 1 秒生效，不用重启。软件更新时只会补上新触感，不会改动你调过的数值。
+
+```ini
+[effect:弹刀]
+event = s000030202     # 游戏里代表这个动作的音效编号
+pattern = deflect      # 波形
+strength = 1.0         # 强度倍率，0 = 关，最多 3.0
+enabled = yes
+```
+
+## 手柄扬声器的弹刀声
+
+出于版权原因，仓库里没有游戏原声，没有录音时手柄扬声器不发声。想要原声，可以自己录：
+
+运行 `dist\record-sound.cmd`，按提示操作即可。或者手动：
+
+1. 游戏里把音乐和语音调到 0，音效最大。
+2. 运行 `probe.exe record 600 cap.wav`，再去弹刀十次以上（只录游戏自己的声音，不录麦克风）。
+3. `probe.exe rank cap.wav session.tsv assets\candidates` 自动挑出几段，放进 `assets\candidates` 即可。
+
+录下的声音只供你自己使用，请不要分享或提交到仓库。
+
+## 工作原理
+
+```
+sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD，不改游戏代码）
+                                      │ 本机 UDP
+                                      ▼
+                                companion.exe ──> 手柄触觉（USB 音频 3/4 声道）
+                                              ──> 自适应扳机（HID）
+                                              ──> 手柄扬声器（USB 音频 1/2 声道）
+```
+
+每个动作都有自己的音效编号，伴随程序据此判断发生了什么。编号是怎么找到的、证据有多强，见 [docs/EVENTS.md](docs/EVENTS.md)。
+
+## 已知限制
+
+- 只支持 USB、只测过游戏 1.06。
+- 分不清"砍中敌人"和"被敌人防住"，也分不清受击者；受击沿用游戏原版震动。
+- 脚步的左右是交替模拟的；扳机阻力是常驻的，不管能不能用。
+- 偶尔可能与其他改写手柄震动的程序冲突：**Steam 的震动模式会让触觉消失**，伴随程序会自动抢回来。
+
+## 许可
+
+[GPL-3.0-or-later](LICENSE)。你可以自由使用、修改和再分发，但衍生作品也必须以 GPL 开源。第三方说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English
+
+An unofficial, fan-made mod that gives *Sekiro: Shadows Die Twice* (PC) real DualSense **haptics**, **adaptive triggers** and a **controller-speaker** deflect sound. Wired USB only, tested on game version 1.06 with one PC and one controller. Contains no game files or game audio.
+
+How it works: a small `xinput1_3.dll` proxy hooks FMOD *in memory only* and reports which sound events play; a separate `companion.exe` turns those into haptics. The game executable is never patched, and removing the DLL undoes everything. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) to build it and [docs/EVENTS.md](docs/EVENTS.md) for how each action is identified.
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
