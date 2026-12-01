@@ -6,7 +6,7 @@
 //! What each event does is data (companion.cfg), see config.rs.
 
 use crate::config::{Config, SampleMode, Trigger, PATTERNS};
-use crate::trigctl::{Side, TriggerCtl};
+use crate::trigctl::{Ready, Side, TriggerCtl};
 use crate::{audio, hid, ms, qpc, qpf, trigger};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
@@ -39,6 +39,49 @@ struct Engine {
     trig: Arc<TriggerCtl>,
     /// Last time any game event arrived: our sign that the game is running.
     last_packet: i64,
+    link: Link,
+}
+
+/// What the DLL last said about the game's state (M datagrams).
+#[derive(Default)]
+struct Link {
+    /// Time of the last usable report; 0 = none since the start or since it said "off".
+    at: i64,
+    ready: [Ready; 2], // [right, left]
+    text: String,
+}
+
+/// The DLL reports at least every 250 ms.
+const LINK_LOST_MS: f64 = 1500.0;
+
+impl Link {
+    /// `p` are the fields after "M <qpc>". Returns true if anything changed.
+    fn take<'a>(&mut self, mut p: impl Iterator<Item = &'a str>, now: i64) -> bool {
+        let sign = |s: Option<&str>| match s {
+            Some("1") => Ready::Yes,
+            Some("0") => Ready::No,
+            _ => Ready::Unknown,
+        };
+        let (phase, l, r) = (p.next().unwrap_or(""), sign(p.next()), sign(p.next()));
+        (self.at, self.ready) = match phase {
+            "play" => (now, [r, l]),
+            "idle" => (now, [Ready::No; 2]),
+            _ => (0, [Ready::Unknown; 2]),
+        };
+        let text = format!("{phase} L2={l:?} R2={r:?} {}", p.next().unwrap_or(""));
+        let changed = text != self.text;
+        self.text = text;
+        changed
+    }
+
+    /// A link that worked and then fell silent means the game closed: release the triggers.
+    fn ready(&self, now: i64) -> [Ready; 2] {
+        if self.at != 0 && ms(now - self.at) > LINK_LOST_MS {
+            [Ready::No; 2]
+        } else {
+            self.ready
+        }
+    }
 }
 
 fn button_names(b: u32) -> Vec<&'static str> {
@@ -86,6 +129,7 @@ impl Engine {
     fn service_triggers(&mut self) {
         let active = self.last_packet != 0 && ms(qpc() - self.last_packet) < 10_000.0;
         self.trig.game_active.store(active, SeqCst);
+        self.trig.set_ready(self.link.ready(qpc()));
     }
 
     fn button_ok(&self, name: &str, within: f64, now: i64) -> bool {
@@ -268,7 +312,7 @@ pub fn run() -> Result<()> {
             let _ = p.speaker_on(0x64, 2);
         }
     }
-    let mut e = Engine { stream, pad, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, fired: HashMap::new(), heard: HashMap::new(), pressed: HashMap::new(), playing: (0, 0), foot_left: false, trig: trig_ctl.clone(), last_packet: 0 };
+    let mut e = Engine { stream, pad, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, fired: HashMap::new(), heard: HashMap::new(), pressed: HashMap::new(), playing: (0, 0), foot_left: false, trig: trig_ctl.clone(), last_packet: 0, link: Link::default() };
     e.apply_triggers();
     let mut prev_buttons: u32 = 8;
     let (t0, mut got) = (qpc(), 0u64);
@@ -276,7 +320,20 @@ pub fn run() -> Result<()> {
     while ms(qpc() - t0) < secs as f64 * 1000.0 {
         if let Ok((now, line)) = net_rx.recv_timeout(Duration::from_millis(20)) {
             let mut p = line.split('\t');
-            if p.next() == Some("S") {
+            let kind = p.next();
+            if kind == Some("M") {
+                p.next();
+                let first = e.link.text.is_empty();
+                if e.link.take(p, now) {
+                    writeln!(f, "{now}\tM\t{}", e.link.text).ok();
+                }
+                if e.link.at != 0 {
+                    e.last_packet = now;
+                }
+                if first {
+                    println!("{}", if e.link.at != 0 { "已读到游戏状态：扳机只在能用时有阻力" } else { "这个游戏版本读不到状态：扳机一直有阻力" });
+                }
+            } else if kind == Some("S") {
                 let (t, name) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
                 let sent: i64 = t.parse().unwrap_or(now);
                 e.last_packet = now;
@@ -361,7 +418,33 @@ pub fn replay() {
 
 #[cfg(test)]
 mod tests {
-    use super::button_names;
+    use super::{button_names, Link, Ready};
+    use crate::qpf;
+
+    fn take(l: &mut Link, s: &str, now: i64) -> bool {
+        l.take(s.split('\t'), now)
+    }
+
+    #[test]
+    fn state_reports() {
+        let sec = qpf() as i64;
+        let mut l = Link::default();
+        assert_eq!(l.ready(100 * sec), [Ready::Unknown; 2], "an old DLL never reports: rest as before");
+        assert!(take(&mut l, "play\t1\t0\ttool=70000", 100 * sec));
+        assert_eq!(l.ready(100 * sec), [Ready::No, Ready::Yes]);
+        assert!(!take(&mut l, "play\t1\t0\ttool=70000", 101 * sec), "a repeat is no change");
+        assert!(take(&mut l, "play\t?\t1\t", 101 * sec));
+        assert_eq!(l.ready(102 * sec), [Ready::Yes, Ready::Unknown]);
+        assert_eq!(l.ready(103 * sec), [Ready::No; 2], "silence: the game closed");
+        take(&mut l, "idle\t0\t0\t", 104 * sec);
+        assert_eq!(l.ready(104 * sec), [Ready::No; 2]);
+        take(&mut l, "off\t?\t?\t", 105 * sec);
+        assert_eq!(l.ready(200 * sec), [Ready::Unknown; 2], "an unknown build is not a closed game");
+        for bad in ["", "play", "play\t1", "\t\t\t", "x\t1\t1"] {
+            take(&mut l, bad, 300 * sec);
+            assert!(!l.ready(300 * sec).contains(&Ready::No), "{bad:?}");
+        }
+    }
 
     #[test]
     fn hat_and_buttons() {

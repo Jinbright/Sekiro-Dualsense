@@ -192,6 +192,7 @@ fn cmd_feel() -> Result<()> {
         ("格挡 B：旧版，短促闷响", audio::P_BLOCK2),
         ("砍中 A：咬入 + 拖曳（默认）", audio::P_SLASH),
         ("砍中 B：一下重击", audio::P_SLASH2),
+        ("被防住：硬碰 + 回弹", audio::P_CLASH),
     ] {
         println!("{name}");
         for _ in 0..3 {
@@ -386,7 +387,7 @@ fn cmd_energy() -> Result<()> {
     sleep_ms(400);
     for (name, p) in [
         ("deflect new", audio::P_DEFLECT), ("deflect old", audio::P_DEFLECT_OLD), ("deflect B", audio::P_DEFLECT2), ("block A (new)", audio::P_BLOCK), ("block B (old)", audio::P_BLOCK2),
-        ("slash A (new)", audio::P_SLASH), ("slash B", audio::P_SLASH2), ("deathblow stab", audio::P_DB_STAB),
+        ("slash A (new)", audio::P_SLASH), ("slash B", audio::P_SLASH2), ("clash", audio::P_CLASH), ("deathblow stab", audio::P_DB_STAB),
     ] {
         let mut bins = vec![(0.0, 0.0); 150];
         for _ in 0..8 {

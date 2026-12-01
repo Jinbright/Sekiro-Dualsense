@@ -15,6 +15,17 @@ pub enum When {
     Pulled,
     /// No resting effect, only the kick when the game event happens.
     Event,
+    /// Only while the game says the action is possible; like `Always` when that is not known.
+    Ready,
+}
+
+/// What the game says about the action behind a trigger.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Ready {
+    #[default]
+    Unknown,
+    No,
+    Yes,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +50,7 @@ struct State {
     pulled: [bool; 2],
     current: [Option<Block>; 2],
     sent_at: [i64; 2],
+    ready: [Ready; 2],
 }
 
 pub struct TriggerCtl {
@@ -56,6 +68,11 @@ impl TriggerCtl {
 
     pub fn configure(&self, right: Side, left: Side) {
         self.st.lock().unwrap().sides = [right, left];
+    }
+
+    /// [right, left]
+    pub fn set_ready(&self, ready: [Ready; 2]) {
+        self.st.lock().unwrap().ready = ready;
     }
 
     pub fn kick(&self, right: bool, block: Block, until: i64) {
@@ -86,6 +103,7 @@ impl TriggerCtl {
                 match cfg.when {
                     When::Always => cfg.base,
                     When::Pulled if s.pulled[i] => cfg.base,
+                    When::Ready if s.ready[i] != Ready::No => cfg.base,
                     _ => OFF,
                 }
             };
@@ -171,6 +189,39 @@ mod tests {
         let c = ctl(When::Event);
         c.update([0, 0], 0);
         assert_eq!(c.update([255, 255], 1), [None, None]);
+    }
+
+    #[test]
+    fn ready_mode_follows_the_game_and_falls_back_to_always() {
+        let c = ctl(When::Ready);
+        let on = Some(weapon(2, 6, 4));
+        assert_eq!(c.update([0, 0], 0), [on, on], "nothing known: rest as before");
+        c.set_ready([Ready::No, Ready::Yes]);
+        assert_eq!(c.update([0, 0], 1), [Some(OFF), None]);
+        c.set_ready([Ready::Yes, Ready::No]);
+        assert_eq!(c.update([0, 0], 2), [on, Some(OFF)]);
+        c.set_ready([Ready::Unknown, Ready::Unknown]);
+        assert_eq!(c.update([0, 0], 3), [None, on]);
+    }
+
+    #[test]
+    fn a_kick_is_felt_even_when_the_action_is_no_longer_possible() {
+        // The last emblem is spent the moment the shuriken leaves.
+        let c = ctl(When::Ready);
+        c.set_ready([Ready::No, Ready::No]);
+        c.update([0, 0], 0);
+        let k = vibration(2, 5, 40);
+        c.kick(true, k, 100);
+        assert_eq!(c.update([0, 0], 10)[0], Some(k));
+        assert_eq!(c.update([0, 0], 100)[0], Some(OFF));
+    }
+
+    #[test]
+    fn other_modes_ignore_what_the_game_says() {
+        let c = ctl(When::Always);
+        c.update([0, 0], 0);
+        c.set_ready([Ready::No, Ready::No]);
+        assert_eq!(c.update([0, 0], 1), [None, None]);
     }
 
     #[test]

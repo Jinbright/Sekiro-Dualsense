@@ -6,14 +6,21 @@
 //!  * forwards every XInput export to System32\xinput1_3.dll, and records button
 //!    changes and rumble writes as context for the sound log;
 //!  * inside the game process only, hooks three FMOD Event functions in
-//!    fmod_event64.dll (never sekiro.exe) and records each sound event.
+//!    fmod_event64.dll (never sekiro.exe) and records each sound event;
+//!  * on the one known game build, reads (never writes) a few values of the game's memory:
+//!    can the grapple and the prosthetic tool be used right now (state.rs).
 //!
 //! It never changes what the game does: every hook calls the original.
 //! Log: sekiro_probe.tsv next to this DLL. Deleting the DLL undoes everything.
 
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc)]
 
+mod gamemem;
 mod hook;
+#[cfg(feature = "memlog")]
+mod memlog;
+mod sha256;
+mod state;
 
 use std::ffi::{c_char, c_void};
 use std::fs::File;
@@ -23,6 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering:
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Where the companion listens.
+const COMPANION: &str = "127.0.0.1:47813";
 
 type HMODULE = *mut c_void;
 type BOOL = i32;
@@ -176,7 +186,14 @@ extern "system" fn hk_start(ev: *mut c_void) -> i32 {
     let res = orig(ev);
     STARTS.fetch_add(1, Relaxed);
     if !TX.get().is_none() {
-        let _ = catch_unwind(AssertUnwindSafe(|| push(unsafe { describe(ev, t, res) })));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let r = unsafe { describe(ev, t, res) };
+            #[cfg(feature = "memlog")]
+            if let Rec::Start { name, .. } = &r {
+                memlog::on_event(t, name);
+            }
+            push(r)
+        }));
     }
     res
 }
@@ -291,7 +308,7 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
     }
     let send = |line: String| {
         if let Some(s) = &sock {
-            let _ = s.send_to(line.as_bytes(), "127.0.0.1:47813");
+            let _ = s.send_to(line.as_bytes(), COMPANION);
         }
     };
     let t_start = std::time::Instant::now();
@@ -497,6 +514,9 @@ pub extern "system" fn DllMain(h: HMODULE, reason: u32, _: *mut c_void) -> BOOL 
                     let _ = TX.set(tx);
                     // The thread only starts running after the loader lock is released.
                     let _ = std::thread::Builder::new().name("probe-log".into()).spawn(move || writer(rx, notes));
+                    state::start(COMPANION);
+                    #[cfg(feature = "memlog")]
+                    memlog::start(dll_dir(), T0.load(SeqCst));
                 }
             }
         });

@@ -34,6 +34,7 @@ pub const P_BUZZ: u32 = 23;
 pub const P_HIT: u32 = 24;
 pub const P_SLASH: u32 = 25;
 pub const P_DODGE: u32 = 29;
+pub const P_CLASH: u32 = 38;
 pub const P_MIKIRI: u32 = 50;
 pub const P_GRAPPLE_SHOOT: u32 = 51;
 pub const P_GRAPPLE_LAND: u32 = 52;
@@ -261,6 +262,14 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
             let u = (t - 0.060).max(0.0);
             let drag = if t >= 0.060 { (0.55 * sine(70.0) + 0.45 * rnd()) * (-u / 0.090).exp() } else { 0.0 };
             ((bite + drag) * 0.78, 0.34)
+        }
+        // My blade stopped by a guard: one hard knock, then a smaller one as it bounces back.
+        // No drag and no ring, so it cannot be taken for a cut or a deflect.
+        P_CLASH => {
+            let knock = sine(66.0) * decay(0.030) + 0.4 * sine(150.0) * decay(0.008);
+            let u = t - 0.070;
+            let bounce = if u > 0.0 { 0.55 * (TAU * 66.0 * u).sin() * (-u / 0.022).exp() } else { 0.0 };
+            ((1.4 * (knock + bounce)).tanh(), 0.17)
         }
         P_SLASH2 => ((0.80 * sine(70.0) + 0.30 * rnd()) * decay(0.080), 0.30),
         // deathblow, split to follow the three sounds: blade in, blade out, finish

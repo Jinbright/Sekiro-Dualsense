@@ -81,6 +81,7 @@ pub const PATTERNS: &[(&str, u32)] = &[
     ("block_short", audio::P_BLOCK2),
     ("slash", audio::P_SLASH),
     ("slash_heavy", audio::P_SLASH2),
+    ("clash", audio::P_CLASH),
     ("deathblow_stab", audio::P_DB_STAB),
     ("deathblow_rip", audio::P_DB_RIP),
     ("deathblow_end", audio::P_DB_END),
@@ -267,6 +268,7 @@ impl Config {
                         t.when = match v.to_lowercase().as_str() {
                             "pulled" => When::Pulled,
                             "event" => When::Event,
+                            "ready" => When::Ready,
                             _ => When::Always,
                         }
                     }
@@ -332,6 +334,9 @@ mod tests {
         assert!(step.alternate && step.priority == 0);
         let land = c.effects.iter().find(|e| e.label == "落地").unwrap();
         assert!(land.matches("c000013030") && !land.matches("c000003013"));
+        let guarded = c.effects.iter().find(|e| e.label == "被防住").expect("guarded-hit section");
+        assert!(guarded.matches("z200000101") && !guarded.matches("z100000101") && !guarded.matches("z100000103"));
+        assert_eq!(guarded.pattern, audio::P_CLASH);
         let d = c.effects.iter().find(|e| e.label == "弹刀").unwrap();
         assert!(d.matches("s000030202") && !d.matches("s000030203") && d.priority == 1);
         // every effect refers to a known waveform (a typo would silently become "none")
@@ -339,6 +344,21 @@ mod tests {
             assert!(e.pattern != 0 || e.label.contains("起手") || e.label.contains("命中"), "{} has no pattern", e.label);
         }
         assert!(c.triggers.len() == 2);
+        assert!(c.triggers.iter().all(|t| t.when == When::Ready));
+        // Files written by earlier versions keep doing what they did.
+        c.apply(&DEFAULT.replace("when = ready", "when = always"));
+        assert!(c.triggers.iter().all(|t| t.when == When::Always));
+    }
+
+    #[test]
+    fn an_older_settings_file_gains_the_new_section_and_keeps_its_values() {
+        let i = DEFAULT.find("# 被防住").unwrap();
+        let j = DEFAULT[i..].find("[effect:忍杀·刺入]").unwrap() + i;
+        let old = format!("{}{}", &DEFAULT[..i], &DEFAULT[j..]).replace("strength = 0.4", "strength = 1.7");
+        let add = missing_sections(&old);
+        assert!(add.contains("[effect:被防住]") && add.matches('[').count() == 1, "{add}");
+        assert!(!add.contains("1.7") && !add.contains("0.4"));
+        assert!(missing_sections(DEFAULT).is_empty());
     }
 
     #[test]

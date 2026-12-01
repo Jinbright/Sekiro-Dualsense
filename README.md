@@ -10,16 +10,16 @@
 
 ## 功能
 
-19 种触感（每种强度、开关、波形都能单独调）：
+20 种触感（每种强度、开关、波形都能单独调）：
 
 | 类别 | 触感 |
 |---|---|
-| 战斗 | 弹刀、格挡、砍中、看破、忍杀（刺入 / 拔刀 / 终结）、闪避 |
+| 战斗 | 弹刀、格挡、砍中、被防住（砍在敌人防御上）、看破、忍杀（刺入 / 拔刀 / 终结）、闪避 |
 | 工具 | 钩绳（发射 / 到位）、手里剑（起手 / 射出，含陶片等投掷物） |
 | 道具 | 葫芦 / 灭火粉、药丸、月影糖、通用"使用道具"轻点击 |
 | 移动 | 跳跃、落地、脚步（左右交替，不区分真实左右脚） |
 
-另外还有：L2 / R2 自适应扳机（常驻阻力，钩绳发射、手里剑射出时短促反馈）；弹刀时手柄扬声器播放音效（可自己录一段原声替换，见下文）。
+另外还有：L2 / R2 自适应扳机（**能用时才有阻力**：L2 看能不能钩绳，R2 看有没有装忍义手、纸人够不够；钩绳发射、手里剑射出时短促反馈）；弹刀时手柄扬声器播放音效（可自己录一段原声替换，见下文）。
 
 ## 需要
 
@@ -30,7 +30,7 @@
 
 ## 安装
 
-1. 自己编译（见[开发](docs/DEVELOPMENT.md)），得到 `dist` 文件夹。
+1. 从 [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases) 下载并解压，或自己编译（见[开发](docs/DEVELOPMENT.md)）得到 `dist` 文件夹。下面的 `dist` 就是解压出来的文件夹。
 2. 把 `dist\game\xinput1_3.dll` 复制到 `sekiro.exe` 所在的文件夹。
 3. 每次玩之前先运行 `dist\start.cmd`，再启动游戏。
 
@@ -58,6 +58,7 @@ enabled = yes
 
 1. 游戏里把音乐和语音调到 0，音效最大。
 2. 运行 `probe.exe record 600 cap.wav`，再去弹刀十次以上（只录游戏自己的声音，不录麦克风）。
+   `start.cmd` 的窗口要一直开着，第 3 步需要它写的 `session.tsv`。
 3. `probe.exe rank cap.wav session.tsv assets\candidates` 自动挑出几段，放进 `assets\candidates` 即可。
 
 录下的声音只供你自己使用，请不要分享或提交到仓库。
@@ -65,7 +66,7 @@ enabled = yes
 ## 工作原理
 
 ```
-sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD，不改游戏代码）
+sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读几个内存值，不改游戏代码）
                                       │ 本机 UDP
                                       ▼
                                 companion.exe ──> 手柄触觉（USB 音频 3/4 声道）
@@ -78,8 +79,9 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD，不改
 ## 已知限制
 
 - 只支持 USB、只测过游戏 1.06。
-- 分不清"砍中敌人"和"被敌人防住"，也分不清受击者；受击沿用游戏原版震动。
-- 脚步的左右是交替模拟的；扳机阻力是常驻的，不管能不能用。
+- 受击沿用游戏原版震动。
+- 脚步的左右是交替模拟的。
+- "能用时才有阻力"要只读地读取游戏内存，只认 1.06 这一个 `sekiro.exe`，其他版本自动退回常驻阻力。开局纸人就是 0 时会保留阻力。
 - 偶尔可能与其他改写手柄震动的程序冲突：**Steam 的震动模式会让触觉消失**，伴随程序会自动抢回来。
 
 ## 许可
@@ -92,6 +94,6 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD，不改
 
 An unofficial, fan-made mod that gives *Sekiro: Shadows Die Twice* (PC) real DualSense **haptics**, **adaptive triggers** and a **controller-speaker** deflect sound. Wired USB only, tested on game version 1.06 with one PC and one controller. Contains no game files or game audio.
 
-How it works: a small `xinput1_3.dll` proxy hooks FMOD *in memory only* and reports which sound events play; a separate `companion.exe` turns those into haptics. The game executable is never patched, and removing the DLL undoes everything. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) to build it and [docs/EVENTS.md](docs/EVENTS.md) for how each action is identified.
+How it works: a small `xinput1_3.dll` proxy hooks FMOD *in memory only* and reports which sound events play, and on the one known game build reads (never writes) whether the grapple and the prosthetic tool can be used; a separate `companion.exe` turns those into haptics. The game executable is never patched, and removing the DLL undoes everything. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) to build it and [docs/EVENTS.md](docs/EVENTS.md) for how each action is identified.
 
 Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -8,3 +8,6 @@ license = "GPL-3.0-or-later"
 name = "xinput1_3"
 crate-type = ["cdylib"]
 
+[features]
+# Diagnostic read-only memory log (logger/src/memlog.rs). Never enabled for releases.
+memlog = []
