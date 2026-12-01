@@ -37,7 +37,8 @@ Field names, offsets and flag bits of the DualSense USB output report were taken
 from the Linux kernel driver `drivers/hid/hid-playstation.c` (GPL-2.0-or-later).
 Only facts about the report layout were used; no driver code was copied.
 
-## Rust crates
+## Rust libraries
 
-Built against the `windows` and `windows-core` crates (MIT or Apache-2.0,
-Microsoft Corporation) and their dependencies; see `Cargo.lock`.
+The programs contain the `windows` crates (Microsoft), `eframe` / `egui` (Emil Ernerfeldt and
+contributors) and their dependencies. Their exact list and licence texts are collected by
+`tools/licenses.ps1` into `THIRD_PARTY_LICENSES.txt`, which is part of every release archive.

@@ -460,6 +460,9 @@ impl App {
             ui.label("纸人 / 一次消耗");
             ui.label(format!("{} / {}", st.emblems.filter(|_| st.in_play).map_or("—".into(), |v| v.to_string()), st.cost.filter(|_| st.in_play).map_or("—".into(), |v| v.to_string())));
             ui.end_row();
+            ui.label("版本");
+            ui.label(env!("CARGO_PKG_VERSION"));
+            ui.end_row();
             ui.label("收到的声音事件");
             ui.label(st.events.to_string());
             ui.end_row();

@@ -6,7 +6,7 @@
 > 非官方、粉丝制作的 mod，与 FromSoftware、Activision、Sony 没有任何关系，相关商标归各自所有者。
 > 本仓库**不包含任何游戏文件或游戏音频**。
 
-**状态：v0.1.0，早期版本。** 目前只在一台电脑、一只手柄、游戏 1.06 上测试过，欢迎一起完善。
+**状态：v0.2.0，早期版本。** 目前只在一台电脑、一只手柄、游戏 1.06 上测试过，欢迎一起完善。
 
 ## 功能
 
@@ -60,7 +60,7 @@ enabled = yes
 
 1. 游戏里把音乐和语音调到 0，音效最大。
 2. 运行 `probe.exe record 600 cap.wav`，再去弹刀十次以上（只录游戏自己的声音，不录麦克风）。
-   `start.cmd` 的窗口要一直开着，第 3 步需要它写的 `session.tsv`。
+   `Sekiro-Dualsense.exe`（或 `start.cmd`）要一直开着，第 3 步需要它写的 `session.tsv`。
 3. `probe.exe rank cap.wav session.tsv assets\candidates` 自动挑出几段，放进 `assets\candidates` 即可。
 
 录下的声音只供你自己使用，请不要分享或提交到仓库。
@@ -71,7 +71,7 @@ enabled = yes
 sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读几个内存值，不改游戏代码）
                                       │ 本机 UDP
                                       ▼
-                                companion.exe ──> 手柄触觉（USB 音频 3/4 声道）
+        Sekiro-Dualsense.exe / companion.exe ──> 手柄触觉（USB 音频 3/4 声道）
                                               ──> 自适应扳机（HID）
                                               ──> 手柄扬声器（USB 音频 1/2 声道）
 ```
@@ -96,6 +96,6 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读
 
 An unofficial, fan-made mod that gives *Sekiro: Shadows Die Twice* (PC) real DualSense **haptics**, **adaptive triggers** and a **controller-speaker** deflect sound. Wired USB only, tested on game version 1.06 with one PC and one controller. Contains no game files or game audio.
 
-How it works: a small `xinput1_3.dll` proxy hooks FMOD *in memory only* and reports which sound events play, and on the one known game build reads (never writes) whether the grapple and the prosthetic tool can be used; a separate `companion.exe` turns those into haptics. The game executable is never patched, and removing the DLL undoes everything. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) to build it and [docs/EVENTS.md](docs/EVENTS.md) for how each action is identified.
+How it works: a small `xinput1_3.dll` proxy hooks FMOD *in memory only* and reports which sound events play, and on the one known game build reads (never writes) whether the grapple and the prosthetic tool can be used; a separate program (`Sekiro-Dualsense.exe`, with a settings window, or the command line `companion.exe`) turns those into haptics. The game executable is never patched, and removing the DLL undoes everything. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) to build it and [docs/EVENTS.md](docs/EVENTS.md) for how each action is identified.
 
 Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).

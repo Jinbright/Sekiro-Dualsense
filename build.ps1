@@ -31,6 +31,7 @@ Copy-Item (Join-Path $rel 'xinput1_3.dll') (Join-Path $game 'xinput1_3.dll')
 Copy-Item 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'CHANGELOG.md' $out
 Copy-Item 'docs\*.md' $docs
 Copy-Item 'tools\record-sound.cmd' $out
+& (Join-Path $PSScriptRoot 'tools\licenses.ps1') (Join-Path $out 'THIRD_PARTY_LICENSES.txt')
 
 $start = @'
 @echo off

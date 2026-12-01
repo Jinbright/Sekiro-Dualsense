@@ -5,6 +5,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod icon;
 mod names;
 
 use eframe::egui;
@@ -37,21 +38,6 @@ fn fonts() -> egui::FontDefinitions {
     defs
 }
 
-/// A red disc with a blade across it, drawn here so no picture file is needed.
-fn icon() -> egui::IconData {
-    const N: i32 = 64;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 31.5, y as f32 - 31.5);
-            let a = ((30.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) * 255.0) as u8;
-            let blade = (dx + dy).abs() < 4.0 && (dx - dy).abs() < 36.0;
-            rgba.extend(if blade { [245, 240, 232, a] } else { [176, 42, 42, a] });
-        }
-    }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
-}
-
 #[link(name = "user32")]
 extern "system" {
     fn MessageBoxW(parent: *mut std::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
@@ -82,7 +68,7 @@ fn main() {
     let option = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let (page, theme) = (option("--page"), option("--theme"));
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Sekiro-Dualsense").with_inner_size([860.0, 640.0]).with_min_inner_size([680.0, 420.0]).with_icon(icon()),
+        viewport: egui::ViewportBuilder::default().with_title("Sekiro-Dualsense").with_inner_size([860.0, 640.0]).with_min_inner_size([680.0, 420.0]).with_icon(egui::IconData { rgba: icon::rgba(64), width: 64, height: 64 }),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

@@ -90,13 +90,55 @@ pub fn of<'a>(list: &[(&'a str, &'a str)], id: &'a str) -> &'a str {
     list.iter().find(|x| x.0 == id).map_or(id, |x| x.1)
 }
 
-/// Prosthetic tools by the first two digits of the item id. Only the one that was seen in the
-/// game has a name here; the others are shown by number.
+/// Prosthetic tools, docs/PROSTHETICS.md.
+const TOOLS: &[(i32, &str)] = &[
+    (70000, "手里剑"),
+    (70100, "陀螺手里剑"),
+    (70200, "刺穿陀螺"),
+    (70300, "幻影苦无"),
+    (70400, "金钱镖"),
+    (70500, "琉璃手里剑"),
+    (71000, "爆竹"),
+    (71100, "弹簧式爆竹"),
+    (71200, "长效火花"),
+    (71300, "紫烟火花"),
+    (72000, "吹火筒"),
+    (72100, "弹簧式吹火筒"),
+    (72200, "气长吹火筒"),
+    (72300, "琉璃之净火"),
+    (73000, "机关斧"),
+    (73100, "弹簧式机关斧"),
+    (73200, "火镰式机关斧"),
+    (73300, "琉璃斧"),
+    (74000, "雾鸦"),
+    (74100, "老羽雾鸦"),
+    (74200, "神羽雾鸦"),
+    (75000, "锈丸"),
+    (75100, "表里锈丸"),
+    (75200, "穿刺锈丸"),
+    (75300, "琉璃锈丸"),
+    (76000, "机关伞"),
+    (76100, "磁铁轴机关伞"),
+    (76200, "朱雀红莲伞"),
+    (76300, "凤凰紫青伞"),
+    (77000, "神隐"),
+    (77100, "二度神隐"),
+    (77200, "捐赠簿"),
+    (78000, "机关长枪"),
+    (78100, "突刺式机关长枪"),
+    (78200, "回旋式机关长枪"),
+    (78300, "螺旋号"),
+    (78400, "火舌"),
+    (79000, "口哨"),
+    (79100, "回声口哨"),
+    (79200, "爱哭鬼"),
+];
+
 pub fn tool(id: i32) -> String {
-    match id {
-        0 => "没有装备".into(),
-        70000..=70999 => "手里剑".into(),
-        _ => format!("{id} 号忍义手"),
+    match TOOLS.iter().find(|t| t.0 == id) {
+        Some(t) => t.1.into(),
+        None if id == 0 => "没有装备".into(),
+        None => id.to_string(),
     }
 }
 
@@ -122,6 +164,16 @@ mod tests {
         assert!(c.effects.iter().filter(|e| group(&e.label, e.pattern).is_some()).all(|e| order(&e.label) < 20));
         assert_eq!(group("我自己加的", 5), Some(Page::Other));
         assert_eq!(group("忍杀·起手", 5), Some(Page::Other), "given a waveform it becomes a real effect");
+    }
+
+    #[test]
+    fn tools_have_the_names_in_the_document() {
+        let doc = include_str!("../../docs/PROSTHETICS.md");
+        assert_eq!(TOOLS.len(), 40);
+        for (id, name) in TOOLS {
+            assert!(doc.contains(&format!("| {id} | {name} |")), "{id}");
+        }
+        assert_eq!([tool(0), tool(71200), tool(77200), tool(79200), tool(80000)], ["没有装备", "长效火花", "捐赠簿", "爱哭鬼", "80000"]);
     }
 
     #[test]
