@@ -11,11 +11,13 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 会编译、跑单元测试，并把成品放进 `dist\`。`link.exe` 有 260 字符路径限制，所以脚本默认把编译目录放在
 `%TEMP%\sds-build`；也可以自己设 `CARGO_TARGET_DIR` 到一个短路径。首次编译需要联网下载依赖（`windows`，以及界面用的 `eframe` / `egui`）。
 
+脚本也会在仓库根目录生成 `sekiro-dualsense-<版本>-win64.zip`。公开发布使用脚本生成的 ZIP，其中包含标准 DLL、程序、文档和许可证。
+
 ## 结构
 
 | 目录 | 作用 |
 |---|---|
-| `logger/` | `xinput1_3.dll` 代理：只挂 `fmod_event64.dll` 的三个导出函数（按字节校验，不匹配就不挂），把音效名经本机 UDP 47813 发出去 |
+| `logger/` | `xinput1_3.dll` 代理。校验后挂接 `fmod_event64.dll` 的三个导出函数，在支持的游戏版本上只读内存，经本机 UDP 47813 发送音效和动作标记。 |
 | `probe/` | 伴随程序和诊断工具（同一个程序，`companion.exe serve` 是伴随程序） |
 | `ui/` | 调节界面 `Sekiro-Dualsense.exe`（egui）。伴随程序在它自己的线程里跑，界面卡住不影响触感 |
 | `selftest/` | 离线自检：在独立进程里加载游戏自己的 FMOD 和我们的 DLL，确认挂钩不改变返回值 |
@@ -28,8 +30,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 ## 为什么拆成两个程序
 
-在游戏进程里，Steam 的覆盖层会隐藏手柄，DLL 读不到手柄。所以 DLL 只负责挂 FMOD 和发消息，读手柄、出触觉
-都在游戏外的伴随程序里做。
+早期实测中，游戏进程内无法枚举到 DualSense。DLL 负责读取游戏事件，伴随程序在游戏进程外读手柄，并负责输出触觉和扳机反馈。
 
 ## 常用命令
 
@@ -45,20 +46,41 @@ probe triggers test|off 试 / 关自适应扳机
 probe record / rank     录制并挑选游戏弹刀声（仅供自己使用）
 ```
 
+## 采样与验证
+
+标准伴随程序生成 `session.tsv`。它记录游戏音效、动作标记、装备状态和手柄按键变化。对照 [事件表](EVENTS.md) 查找触发条件。
+
+需要对照底层动画或接触标记时，可用短 `CARGO_TARGET_DIR` 构建诊断 DLL：
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'sds-memlog'
+cargo build --locked --release -p logger --features memlog
+```
+
+临时使用诊断 DLL 后，游戏目录每次启动会生成一份 `sekiro_mem_<时间>.tsv`。用日志头的 QPC 起点与 `session.tsv` 对齐。诊断 DLL、实机日志、录音和个人配置应留在本地。
+
+`probe replay` 检查已记录的事件会匹配哪些配置。按键门槛、实时播放优先级与物理手感要通过实机确认。DLL 转发和 FMOD 挂钩可另用离线自检：
+
+```powershell
+cargo run --locked --release -p selftest -- "C:\Games\Sekiro" (Resolve-Path .\dist\game\xinput1_3.dll)
+```
+
+将示例游戏路径换成实际路径。自检会在测试 DLL 旁写入 `sekiro_probe.tsv`。
+
 ## 加一个触感
 
 1. 在 `probe/src/audio.rs` 加一个波形（参考现有写法），并在 `config.rs` 的 `PATTERNS` 登记名字。
 2. 在 `probe/src/default.cfg` 加一段 `[effect:...]`，写好 `event`、`pattern`、`strength`。旧用户的设置文件会自动补上
    新的一段，不会改动他们调过的值。
-3. `cargo test` 会检查每个触感都有有效波形。
+3. 在 `ui/src/names.rs` 登记波形的显示名和反馈的页面。忍义手反馈要加入对应的 `TOOL_FAMILIES` 条目。
+4. 运行 `cargo test --locked --workspace`。修改诊断采样时再运行 `cargo test --locked -p logger --features memlog`。
 
 马达响应（加速度计实测，仅约 110 Hz 以下可信）：60–70 Hz 最强，150 Hz 约为峰值的三成，200 Hz 以上很弱，
 所以需要"有力"的触感要把主要能量放在低频。
 
 ## 延迟
 
-在一台电脑上实测（`probe latdiag`）：从触发到手柄动约 **68–104 ms**，其中约 50 ms 来自手柄本身，其余在
-Windows 音频路径里。不同电脑、不同音效软件差异会很大，欢迎补充数据。
+同一台电脑的两次 `probe latdiag` 采样，从触发到手柄产生可测震动约为 **68 ms** 和 **104 ms**，其中手柄侧约 50 ms。两次采样之间有多项环境变化，差异的具体成因未单独验证。
 
 ## 还没做
 
