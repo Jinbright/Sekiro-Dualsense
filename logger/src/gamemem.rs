@@ -73,7 +73,7 @@ pub struct Game<M: Mem> {
     pub base: u64,
 }
 
-// `world` and `flags` are only used by the diagnostic log.
+// The diagnostic log also follows the player's world to find the locked target.
 #[cfg_attr(not(feature = "memlog"), allow(dead_code))]
 pub struct Player {
     pub world: u64,
@@ -82,7 +82,39 @@ pub struct Player {
     pub flags: u64,
 }
 
+/// The last ten clips submitted by the animation module.
+pub struct AnimationRing([u8; 0xcc]);
+
+impl AnimationRing {
+    pub const LEN: i32 = 10;
+
+    pub fn next(&self) -> i32 {
+        i32_at(&self.0, 0xc8)
+    }
+
+    pub fn entry(&self, index: i32) -> (i32, f32) {
+        let offset = index as usize * 0x14;
+        (i32_at(&self.0, offset), f32::from_le_bytes(arr(&self.0, offset + 8)))
+    }
+
+    pub fn recently_started(&self, clip: i32) -> Option<bool> {
+        let next = self.next();
+        if !(0..Self::LEN).contains(&next) {
+            return None;
+        }
+        // A single frame can submit multiple clips. Check the most recent entries.
+        Some((1..=4).any(|back| {
+            let (id, elapsed) = self.entry((next - back).rem_euclid(Self::LEN));
+            id == clip && (0.0..=0.07).contains(&elapsed)
+        }))
+    }
+}
+
 impl<M: Mem> Game<M> {
+    pub fn animation_ring(&self, module: u64) -> Option<AnimationRing> {
+        self.bytes(module + 0x20).map(AnimationRing)
+    }
+
     pub fn bytes<const N: usize>(&self, a: u64) -> Option<[u8; N]> {
         if !(0x10000..0x7fff_ffff_0000).contains(&a) {
             return None;

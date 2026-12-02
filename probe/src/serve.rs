@@ -133,6 +133,402 @@ struct Engine {
     /// Last time any game event arrived: our sign that the game is running.
     last_packet: i64,
     link: Link,
+    r2_profile: Option<i32>,
+    sound_cues: SoundCues,
+    raven_travel: Option<RavenTravel>,
+}
+
+struct RavenTravel {
+    blink_at: i64,
+    directed: bool,
+    motion_started: bool,
+    fire_pending: bool,
+}
+
+impl RavenTravel {
+    const START_MS: f64 = 400.0;
+    const FIRE_MS: f64 = 1300.0;
+    const EXPIRE_MS: f64 = Self::FIRE_MS + 100.0;
+
+    fn sample(&mut self, elapsed: f64, stick_active: bool) -> Option<&'static str> {
+        if elapsed > Self::EXPIRE_MS {
+            return None;
+        }
+        if elapsed < Self::START_MS {
+            self.directed |= stick_active;
+            return None;
+        }
+        if !self.motion_started {
+            self.motion_started = true;
+            if elapsed <= Self::START_MS + 80.0 {
+                return Some(if self.directed {
+                    "prosthetic.mist_raven.travel"
+                } else {
+                    "prosthetic.mist_raven.jump"
+                });
+            }
+        }
+        if self.fire_pending && elapsed >= Self::FIRE_MS {
+            self.fire_pending = false;
+            return Some("prosthetic.mist_raven.fire");
+        }
+        None
+    }
+}
+
+/// Attribute sounds using recent player actions reported by the game DLL.
+#[derive(Clone, Copy)]
+enum ItemUse {
+    Powder,
+    CeramicShard,
+}
+
+#[derive(Clone, Copy)]
+enum SpearMove {
+    Preparing { flame: bool },
+    Thrusting,
+    Charging,
+}
+
+struct PendingFirecracker {
+    at: f64,
+    sound: &'static str,
+    effect: &'static str,
+    earliest_ms: f64,
+    latest_ms: f64,
+}
+
+impl PendingFirecracker {
+    fn from_cast(marker: &str, at: f64) -> Option<Self> {
+        let (sound, effect, earliest_ms, latest_ms) = match marker {
+            "prosthetic.firecracker.cast" => ("s000300071", "prosthetic.firecracker", 100.0, 950.0),
+            "prosthetic.firecracker.spring.cast" => ("s000300071", "prosthetic.firecracker.spring", 100.0, 950.0),
+            "prosthetic.firecracker.long.cast" => ("s000300075", "prosthetic.firecracker.long", 100.0, 1050.0),
+            "prosthetic.firecracker.purple.cast" => ("s000304020", "prosthetic.firecracker.purple", 850.0, 2050.0),
+            _ => return None,
+        };
+        Some(Self { at, sound, effect, earliest_ms, latest_ms })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whistle {
+    MountainEcho,
+    Malcontent,
+}
+
+// The held whistle's remote sound arrived about five seconds after its emblem debit.
+const WHISTLE_ECHO_MIN_MS: f64 = 4700.0;
+const WHISTLE_ECHO_MAX_MS: f64 = 5500.0;
+
+struct PendingAxe {
+    started_at: f64,
+    blast: Option<&'static str>,
+    spun_at: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum RavenCue {
+    Windup { fire: bool },
+    Fire,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shuriken {
+    Spinning,
+    Kunai,
+    Sen,
+}
+
+struct ShurikenCast {
+    tool: Shuriken,
+    at: f64,
+    tap: bool,
+}
+
+struct ShurikenFollowUp {
+    at: f64,
+    effect: &'static str,
+}
+
+#[derive(Default)]
+struct ShurikenCues {
+    cast: Option<ShurikenCast>,
+    tap_at: Option<f64>,
+    tap_hits: VecDeque<ShurikenFollowUp>,
+    spins: VecDeque<ShurikenFollowUp>,
+    butterflies: VecDeque<ShurikenFollowUp>,
+}
+
+impl ShurikenCues {
+    fn route(&mut self, name: &str, now: f64) -> Option<&'static str> {
+        let windup = match name {
+            "prosthetic.shuriken.spin.windup" => Some(Shuriken::Spinning),
+            "prosthetic.shuriken.kunai.windup" => Some(Shuriken::Kunai),
+            "prosthetic.shuriken.sen.windup" => Some(Shuriken::Sen),
+            _ => None,
+        };
+        if let Some(tool) = windup {
+            self.cast = Some(ShurikenCast { tool, at: now, tap: false });
+            self.spins.retain(|release| now - release.at <= 460.0);
+            self.butterflies.retain(|release| now - release.at <= 930.0);
+        }
+        match name {
+            "prosthetic.shuriken.tap" => {
+                self.tap_at = Some(now);
+                if let Some(cast) = self.cast.as_mut().filter(|cast| (180.0..=485.0).contains(&(now - cast.at))) {
+                    cast.tap = true;
+                }
+            }
+            "c000004043" => {
+                self.release(Shuriken::Spinning, now, 500.0..=870.0, false)?;
+                self.spins.push_back(ShurikenFollowUp { at: now, effect: "prosthetic.shuriken.spin.hit" });
+                return Some("prosthetic.shuriken.charge");
+            }
+            "s100304010" => {
+                let tap = self.release(Shuriken::Kunai, now, 275.0..=870.0, true)?;
+                let effect = if tap {
+                    "prosthetic.shuriken.kunai.butterflies"
+                } else {
+                    "prosthetic.shuriken.kunai.butterflies.charge"
+                };
+                self.butterflies.push_back(ShurikenFollowUp { at: now, effect });
+                return (!tap).then_some("prosthetic.shuriken.kunai.release");
+            }
+            "c000004105" => {
+                self.release(Shuriken::Sen, now, 500.0..=870.0, false)?;
+                return Some("prosthetic.shuriken.sen.release");
+            }
+            "s000300088" => {
+                return Self::follow_up(&mut self.spins, now, 80.0..=460.0);
+            }
+            "s000304005" => {
+                // These also sound in a tight group at launch. Only the late group is the chase.
+                return Self::follow_up(&mut self.butterflies, now, 360.0..=930.0);
+            }
+            "z100000103" | "z200000101" => {
+                return Self::follow_up(&mut self.tap_hits, now, 0.0..=750.0);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn confirm_tap_launch(&mut self, now: f64) {
+        // A tap clip alone can be interrupted, and the unqualified launch sound is shared.
+        if self.tap_at.take().is_some_and(|at| (0.0..=180.0).contains(&(now - at))) {
+            self.tap_hits.retain(|release| now - release.at <= 750.0);
+            self.tap_hits.push_back(ShurikenFollowUp { at: now, effect: "prosthetic.shuriken.tap.hit" });
+        }
+    }
+
+    fn release(&mut self, tool: Shuriken, now: f64, window: std::ops::RangeInclusive<f64>, allow_tap: bool) -> Option<bool> {
+        if self.cast.as_ref().is_some_and(|cast| {
+            cast.tool == tool && (allow_tap || !cast.tap) && window.contains(&(now - cast.at))
+        }) {
+            return self.cast.take().map(|cast| cast.tap);
+        }
+        None
+    }
+
+    fn follow_up(releases: &mut VecDeque<ShurikenFollowUp>, now: f64, window: std::ops::RangeInclusive<f64>) -> Option<&'static str> {
+        releases.retain(|release| now - release.at <= *window.end());
+        let index = releases.iter().position(|release| window.contains(&(now - release.at)))?;
+        releases.remove(index).map(|release| release.effect)
+    }
+}
+
+#[derive(Default)]
+struct SoundCues {
+    axe: Option<PendingAxe>,
+    whistle_tap: Option<(Whistle, f64)>,
+    whistle_echoes: VecDeque<(Whistle, f64)>,
+    pending: Option<(ItemUse, f64)>,
+    firecrackers: VecDeque<PendingFirecracker>,
+    umbrella_at: Option<f64>,
+    spear: Option<(SpearMove, f64)>,
+    raven: Option<(RavenCue, f64)>,
+    shuriken: ShurikenCues,
+}
+
+impl SoundCues {
+    fn route<'a>(&mut self, name: &'a str, now_ms: f64) -> &'a str {
+        if let Some(cast) = PendingFirecracker::from_cast(name, now_ms) {
+            self.firecrackers.retain(|pending| now_ms - pending.at <= pending.latest_ms);
+            self.firecrackers.push_back(cast);
+            return name;
+        }
+        if let Some(effect) = self.shuriken.route(name, now_ms) {
+            return effect;
+        }
+        match name {
+            "prosthetic.axe.swing" => self.axe = None,
+            "prosthetic.axe.upgrade.windup" | "prosthetic.axe.sparking.windup" | "prosthetic.axe.lazulite.windup" => {
+                let blast = match name {
+                    "prosthetic.axe.sparking.windup" => Some("prosthetic.axe.blast"),
+                    "prosthetic.axe.lazulite.windup" => Some("prosthetic.axe.lazulite.blast"),
+                    _ => None,
+                };
+                self.axe = Some(PendingAxe {
+                    started_at: now_ms,
+                    blast,
+                    spun_at: None,
+                });
+                return "prosthetic.axe.swing";
+            }
+            "c000004321" => {
+                if let Some(axe) = &mut self.axe {
+                    if axe.spun_at.is_none() && (900.0..=1950.0).contains(&(now_ms - axe.started_at)) {
+                        axe.spun_at = Some(now_ms);
+                        return "prosthetic.axe.spin";
+                    }
+                }
+            }
+            "c000004331" => {
+                // Taps use this cue too. Only a recorded first spin opens the second one.
+                if let Some(axe) = &mut self.axe {
+                    if axe.spun_at.is_some_and(|at| (750.0..=1350.0).contains(&(now_ms - at))) {
+                        axe.spun_at = None;
+                        return "prosthetic.axe.spin";
+                    }
+                }
+            }
+            "s000300155" => {
+                let blast = self.axe.as_ref()
+                    .filter(|axe| (950.0..=3500.0).contains(&(now_ms - axe.started_at)))
+                    .and_then(|axe| axe.blast);
+                if let Some(blast) = blast {
+                    self.axe = None;
+                    return blast;
+                }
+            }
+            "prosthetic.whistle.cast" => self.whistle_tap = None,
+            "prosthetic.whistle.mountain.tap_start" => self.whistle_tap = Some((Whistle::MountainEcho, now_ms)),
+            "prosthetic.whistle.malcontent.tap_start" => self.whistle_tap = Some((Whistle::Malcontent, now_ms)),
+            "prosthetic.whistle.mountain.echo_armed" => self.arm_whistle_echo(Whistle::MountainEcho, now_ms),
+            "prosthetic.whistle.malcontent.echo_armed" => self.arm_whistle_echo(Whistle::Malcontent, now_ms),
+            "s000300200" | "s000300201" => return self.route_whistle(Whistle::MountainEcho, name, now_ms),
+            "s000304200" | "s000304201" => return self.route_whistle(Whistle::Malcontent, name, now_ms),
+            "prosthetic.umbrella.open" => self.umbrella_at = Some(now_ms),
+            "prosthetic.spear.flame.prepare" | "prosthetic.spear.cleave.prepare" => {
+                let flame = name == "prosthetic.spear.flame.prepare";
+                self.spear = Some((SpearMove::Preparing { flame }, now_ms));
+            }
+            "prosthetic.spear.sweep.thrust_start" | "prosthetic.spear.flame.thrust_start" => {
+                self.spear = Some((SpearMove::Thrusting, now_ms));
+            }
+            "prosthetic.spear.charge.ready" => self.spear = Some((SpearMove::Charging, now_ms)),
+            "prosthetic.mist_raven.windup" | "prosthetic.mist_raven.great.windup" => {
+                let fire = name == "prosthetic.mist_raven.great.windup";
+                self.raven = Some((RavenCue::Windup { fire }, now_ms));
+            }
+            "s000303020" => {
+                if let Some((RavenCue::Windup { fire }, at)) = self.raven {
+                    if (200.0..=550.0).contains(&(now_ms - at)) {
+                        self.raven = fire.then_some((RavenCue::Fire, now_ms));
+                        return "prosthetic.mist_raven";
+                    }
+                }
+            }
+            "s000304056" => {
+                // Great Feather plays three fire sounds about 100 ms apart. Use the first.
+                if let Some((RavenCue::Fire, at)) = self.raven {
+                    if (290.0..=570.0).contains(&(now_ms - at)) {
+                        self.raven = None;
+                        return "prosthetic.mist_raven.fire.cue";
+                    }
+                }
+            }
+            "s000300071" | "s000300075" | "s000304020" => {
+                self.firecrackers.retain(|cast| now_ms - cast.at <= cast.latest_ms);
+                let index = self.firecrackers.iter().position(|cast| {
+                    name == cast.sound && (cast.earliest_ms..=cast.latest_ms).contains(&(now_ms - cast.at))
+                });
+                if let Some(cast) = index.and_then(|i| self.firecrackers.remove(i)) {
+                    return cast.effect;
+                }
+            }
+            "c000004072" => {
+                if self.umbrella_at.take().is_some_and(|at| (200.0..=650.0).contains(&(now_ms - at))) {
+                    return "prosthetic.umbrella";
+                }
+            }
+            "c000004053" => {
+                if let Some((SpearMove::Thrusting, at)) = self.spear {
+                    if (250.0..=650.0).contains(&(now_ms - at)) {
+                        self.spear = None;
+                        return "prosthetic.spear.thrust";
+                    }
+                }
+                if let Some((SpearMove::Charging, at)) = self.spear {
+                    if (220.0..=540.0).contains(&(now_ms - at)) {
+                        self.spear = None;
+                        return "prosthetic.spear.charge";
+                    }
+                }
+            }
+            "c000004056" => {
+                if let Some((SpearMove::Preparing { flame }, at)) = self.spear {
+                    if (650.0..=1500.0).contains(&(now_ms - at)) {
+                        self.spear = None;
+                        return if flame { "prosthetic.spear.flame.sweep" } else { "prosthetic.spear.cleave.sweep" };
+                    }
+                }
+            }
+            "item.dousing_powder.start" => self.pending = Some((ItemUse::Powder, now_ms)),
+            "item.ceramic_shard.start" => self.pending = Some((ItemUse::CeramicShard, now_ms)),
+            "item.gourd.start" | "item.pellet.start" | "item.gachiin.start" => self.pending = None,
+            "s000300042" => {
+                if let Some((ItemUse::Powder, at)) = self.pending {
+                    self.pending = None;
+                    if (0.0..=1450.0).contains(&(now_ms - at)) {
+                        return "item.dousing_powder.used";
+                    }
+                }
+            }
+            "c228004001" => {
+                if let Some((ItemUse::CeramicShard, at)) = self.pending {
+                    self.pending = None;
+                    if (0.0..=900.0).contains(&(now_ms - at)) {
+                        return "item.ceramic_shard.thrown";
+                    }
+                }
+                self.shuriken.confirm_tap_launch(now_ms);
+            }
+            _ => {}
+        }
+        name
+    }
+
+    fn arm_whistle_echo(&mut self, whistle: Whistle, now_ms: f64) {
+        self.whistle_echoes.retain(|&(_, at)| now_ms - at <= WHISTLE_ECHO_MAX_MS);
+        self.whistle_echoes.push_back((whistle, now_ms));
+    }
+
+    fn route_whistle<'a>(&mut self, whistle: Whistle, name: &'a str, now_ms: f64) -> &'a str {
+        if self.whistle_tap.is_some_and(|(tap, at)| tap == whistle && (0.0..=1100.0).contains(&(now_ms - at))) {
+            return match whistle {
+                Whistle::MountainEcho => "prosthetic.whistle.mountain.tap",
+                Whistle::Malcontent => "prosthetic.whistle.malcontent.tap",
+            };
+        }
+
+        // Both near cues of a held use end in 200. The distant cue ends in 201.
+        if name.ends_with("201") {
+            self.whistle_echoes.retain(|&(_, at)| now_ms - at <= WHISTLE_ECHO_MAX_MS);
+            let index = self.whistle_echoes.iter().position(|&(pending, at)| {
+                pending == whistle && (WHISTLE_ECHO_MIN_MS..=WHISTLE_ECHO_MAX_MS).contains(&(now_ms - at))
+            });
+            if let Some(i) = index {
+                self.whistle_echoes.remove(i);
+                return match whistle {
+                    Whistle::MountainEcho => "prosthetic.whistle.mountain.echo",
+                    Whistle::Malcontent => "prosthetic.whistle.malcontent.echo",
+                };
+            }
+        }
+        name
+    }
 }
 
 /// What the DLL last said about the game's state (M datagrams).
@@ -170,6 +566,20 @@ impl Link {
     /// A number from the details, e.g. `emblems=12`.
     fn number(&self, key: &str) -> Option<i32> {
         self.text.split(' ').find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse().ok())
+    }
+
+    fn r2_profile(&self, now: i64) -> Option<i32> {
+        if self.at == 0 || ms(now - self.at) >= LINK_LOST_MS || !self.text.starts_with("play ") {
+            return None;
+        }
+        match self.number("tool=")? {
+            71000..=71999 => Some(71),
+            73000 | 73100 | 73200 | 73300 => Some(73),
+            76000..=76999 => Some(76),
+            77000 | 77100 | 77200 => Some(77),
+            79000 | 79100 | 79200 => Some(79),
+            _ => None,
+        }
     }
 
     /// A link that worked and then fell silent means the game closed: release the triggers.
@@ -245,7 +655,15 @@ impl Engine {
     fn apply_triggers(&self) {
         let mut sides = [Side::default(), Side::default()]; // [right, left]
         for t in &self.cfg.triggers {
-            sides[if t.right { 0 } else { 1 }] = Side { enabled: t.enabled, when: t.when, base: trigger::build(&t.mode, t.start, t.end, t.strength, t.kick_freq), threshold: t.threshold };
+            let base = match (t.right, t.mode.as_str(), t.strength, self.r2_profile) {
+                (true, "weapon", 1..=8, Some(71)) => trigger::weapon(3, 7, t.firecracker_strength),
+                (true, "weapon", 1..=8, Some(73)) => trigger::feedback_ramp(2, t.axe_strength),
+                (true, "weapon", 1..=8, Some(76)) => trigger::feedback(2, t.umbrella_strength),
+                (true, "weapon", 1..=8, Some(77)) => trigger::feedback_ramp(2, t.divine_strength),
+                (true, "weapon", 1..=8, Some(79)) => trigger::feedback_ramp(2, t.whistle_strength),
+                _ => trigger::build(&t.mode, t.start, t.end, t.strength, t.kick_freq),
+            };
+            sides[if t.right { 0 } else { 1 }] = Side { enabled: t.enabled, when: t.when, base, threshold: t.threshold };
         }
         self.trig.configure(sides[0], sides[1]);
     }
@@ -261,9 +679,15 @@ impl Engine {
 
     /// Adaptive triggers stay on while the game is sending events; 10 s of silence means it closed.
     fn service_triggers(&mut self) {
-        let active = self.last_packet != 0 && ms(qpc() - self.last_packet) < 10_000.0;
+        let now = qpc();
+        let profile = self.link.r2_profile(now);
+        if profile != self.r2_profile {
+            self.r2_profile = profile;
+            self.apply_triggers();
+        }
+        let active = self.last_packet != 0 && ms(now - self.last_packet) < 10_000.0;
         self.trig.game_active.store(active, SeqCst);
-        self.trig.set_ready(self.link.ready(qpc()));
+        self.trig.set_ready(self.link.ready(now));
     }
 
     fn button_ok(&self, name: &str, within: f64, now: i64) -> bool {
@@ -342,7 +766,9 @@ impl Engine {
         if let Some(s) = &self.stream {
             s.trigger_gain(pat, gain);
         }
-        self.playing = (priority, qpc() + (audio::duration_ms(pat) / 1000.0 * qpf()) as i64);
+        if pat != audio::P_DIVINE_GUST {
+            self.playing = (priority, qpc() + (audio::duration_ms(pat) / 1000.0 * qpf()) as i64);
+        }
         if (audio::P_DB_STAB..=audio::P_DB_END).contains(&pattern) {
             self.hold_until = qpc() + (0.7 * qpf()) as i64;
         }
@@ -355,6 +781,22 @@ impl Engine {
     /// Returns the label of the effect that fired, if any.
     fn on_event(&mut self, name: &str) -> Option<String> {
         let now = qpc();
+        let routed = self.sound_cues.route(name, ms(now));
+        if name == "s000303020" && routed == "prosthetic.mist_raven" {
+            self.raven_travel = Some(RavenTravel {
+                blink_at: now,
+                directed: self.pad.as_ref().is_some_and(hid::Pad::left_stick_active),
+                motion_started: false,
+                fire_pending: false,
+            });
+        }
+        if routed == "prosthetic.mist_raven.fire.cue" {
+            if let Some(travel) = &mut self.raven_travel {
+                travel.fire_pending = true;
+            }
+            return None;
+        }
+        let name = routed;
         let (cur_prio, cur_end) = self.playing;
         let hit = self.cfg.effects.iter().position(|e| {
             e.enabled
@@ -465,7 +907,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
 
     let (tx, rx) = std::sync::mpsc::channel::<(i64, u32)>();
     let trig_ctl = Arc::new(TriggerCtl::new((2.0 * qpf()) as i64)); // re-send resting effects every 2 s
-    let mut e = Engine { stream: None, pad: None, console: opts.console, recent: VecDeque::new(), fired_count: 0, buttons: tx, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, fired: HashMap::new(), heard: HashMap::new(), pressed: HashMap::new(), playing: (0, 0), foot_left: false, trig: trig_ctl, last_packet: 0, link: Link::default() };
+    let mut e = Engine { stream: None, pad: None, console: opts.console, recent: VecDeque::new(), fired_count: 0, buttons: tx, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, fired: HashMap::new(), heard: HashMap::new(), pressed: HashMap::new(), playing: (0, 0), foot_left: false, trig: trig_ctl, last_packet: 0, link: Link::default(), r2_profile: None, sound_cues: SoundCues::default(), raven_travel: None };
     e.apply_settings();
     let (p, s) = e.connect();
     if let Err(err) = p {
@@ -518,8 +960,44 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 if e.link.at != 0 {
                     e.last_packet = now;
                 }
+                if !e.link.text.starts_with("play ") {
+                    e.sound_cues = SoundCues::default();
+                    e.raven_travel = None;
+                }
                 if first {
                     say((if e.link.at != 0 { "已读到游戏状态：扳机只在能用时有阻力" } else { "这个游戏版本读不到状态：扳机一直有阻力" }).into());
+                }
+            } else if kind == Some("A") {
+                let sent = p.next().and_then(|t| t.parse::<i64>().ok());
+                if let (Some(sent), Some(name)) = (sent, p.next()) {
+                    let age = ms(now - sent);
+                    if matches!(name,
+                        "prosthetic.firecracker" | "prosthetic.umbrella" | "prosthetic.axe.swing"
+                        | "prosthetic.axe.upgrade.windup" | "prosthetic.axe.sparking.windup" | "prosthetic.axe.lazulite.windup"
+                        | "prosthetic.firecracker.cast" | "prosthetic.umbrella.open"
+                        | "prosthetic.firecracker.spring.cast" | "prosthetic.firecracker.long.cast"
+                        | "prosthetic.firecracker.purple.cast"
+                        | "prosthetic.axe.contact" | "prosthetic.flame_vent" | "prosthetic.sacred_flame" | "prosthetic.mist_raven"
+                        | "prosthetic.mist_raven.windup" | "prosthetic.mist_raven.great.windup"
+                        | "prosthetic.shuriken.spin.windup" | "prosthetic.shuriken.kunai.windup"
+                        | "prosthetic.shuriken.sen.windup" | "prosthetic.shuriken.tap"
+                        | "prosthetic.spear.thrust" | "prosthetic.spear.impact"
+                        | "prosthetic.spear.flame.prepare" | "prosthetic.spear.flame.thrust_start"
+                        | "prosthetic.spear.cleave.prepare" | "prosthetic.spear.sweep.thrust_start"
+                        | "prosthetic.spear.charge.ready"
+                        | "prosthetic.spear.pull" | "prosthetic.spear.grab"
+                        | "prosthetic.sabimaru.swing" | "prosthetic.sabimaru.contact"
+                        | "prosthetic.sabimaru.finisher_swing" | "prosthetic.sabimaru.finisher_contact"
+                        | "prosthetic.divine.charge" | "prosthetic.divine.cast" | "prosthetic.whistle.cast"
+                        | "prosthetic.whistle.mountain.tap_start" | "prosthetic.whistle.malcontent.tap_start"
+                        | "prosthetic.whistle.mountain.echo_armed" | "prosthetic.whistle.malcontent.echo_armed"
+                        | "prosthetic.upgrade.activate"
+                        | "item.gourd.start" | "item.dousing_powder.start" | "item.ceramic_shard.start"
+                        | "item.pellet.start" | "item.gachiin.start"
+                    ) && (0.0..=250.0).contains(&age) {
+                        let label = e.on_event(name).unwrap_or_default();
+                        writeln!(f, "{now}\tA\t{name}\t{age:.2}\t{label}").ok();
+                    }
                 }
             } else if kind == Some("S") {
                 let (t, name) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
@@ -531,6 +1009,19 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                     say(format!("已收到第一个游戏事件：{name}"));
                 }
                 writeln!(f, "{now}\tS\t{name}\t{:.2}\t{label}\t{:.2}", ms(now - sent), p.next().unwrap_or("0").parse::<f64>().unwrap_or(0.0)).ok();
+            }
+        }
+        if let Some(travel) = &mut e.raven_travel {
+            let now = qpc();
+            let elapsed = ms(now - travel.blink_at);
+            let stick_active = e.pad.as_ref().is_some_and(hid::Pad::left_stick_active);
+            let action = travel.sample(elapsed, stick_active);
+            if elapsed > RavenTravel::EXPIRE_MS {
+                e.raven_travel = None;
+            }
+            if let Some(name) = action {
+                let label = e.on_event(name).unwrap_or_default();
+                writeln!(f, "{now}\tA\t{name}\t0.00\t{label}").ok();
             }
         }
         while let Ok(c) = cmds.try_recv() {
@@ -641,14 +1132,26 @@ pub fn replay() {
     let path = std::env::args().nth(2).expect("log path");
     let text = std::fs::read_to_string(&path).expect("read log");
     let cfg = Config::load();
+    let mut sound_cues = SoundCues::default();
     let mut fired: HashMap<String, f64> = HashMap::new();
     let mut heard: HashMap<String, f64> = HashMap::new();
+    let qpc_header = text.lines().next().and_then(|line| line.strip_prefix("# companion qpf="))
+        .and_then(|line| line.split_once(" qpc="))
+        .and_then(|(freq, start)| Some((freq.parse::<f64>().ok()?, start.parse::<i64>().ok()?)))
+        .filter(|(freq, _)| freq.is_finite() && *freq > 0.0);
     for l in text.lines().filter(|l| !l.starts_with('#')) {
         let c: Vec<&str> = l.split('\t').collect();
-        if c.len() < 3 || c[1] != "START" {
-            continue;
+        let &[at, kind, name, ..] = c.as_slice() else { continue };
+        let t = match (qpc_header, kind) {
+            (None, "START") => at.parse::<f64>().ok(),
+            (Some((freq, start)), "S" | "A") => at.parse::<i64>().ok().map(|at| at.saturating_sub(start) as f64 * 1000.0 / freq),
+            _ => None,
+        };
+        if kind == "M" && !name.starts_with("play ") {
+            sound_cues = SoundCues::default();
         }
-        let (t, name): (f64, &str) = (c[0].parse().unwrap_or(0.0), c[2]);
+        let Some(t) = t else { continue };
+        let name = sound_cues.route(name, t);
         if let Some(e) = cfg.effects.iter().find(|e| {
             e.enabled
                 && e.matches(name)
@@ -676,6 +1179,255 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_item_sound_follows_each_use_and_keeps_the_old_fallback() {
+        let mut items = super::SoundCues::default();
+        let sound = "s000300042";
+        assert_eq!(items.route(sound, 0.0), sound);
+        items.route("item.dousing_powder.start", 100.0);
+        assert_eq!(items.route(sound, 1150.0), "item.dousing_powder.used");
+        items.route("item.dousing_powder.start", 2000.0);
+        assert_eq!(items.route(sound, 3050.0), "item.dousing_powder.used");
+        assert_eq!(items.route(sound, 3100.0), sound, "the marker is consumed");
+        items.route("item.dousing_powder.start", 4000.0);
+        items.route("item.gourd.start", 4500.0);
+        assert_eq!(items.route(sound, 5250.0), sound, "gourd supersedes an interrupted use");
+        items.route("item.dousing_powder.start", 6000.0);
+        assert_eq!(items.route(sound, 7500.0), sound, "stale marker");
+    }
+
+    #[test]
+    fn ceramic_shards_do_not_fire_the_shuriken_event() {
+        let mut items = super::SoundCues::default();
+        let sound = "c228004001";
+        assert_eq!(items.route(sound, 0.0), sound, "regular shuriken");
+        items.route("item.ceramic_shard.start", 100.0);
+        assert_eq!(items.route("s000300042", 220.0), "s000300042", "unrelated cue keeps the marker");
+        assert_eq!(items.route(sound, 650.0), "item.ceramic_shard.thrown");
+        assert_eq!(items.route(sound, 680.0), sound, "each throw consumes its marker");
+        items.route("item.ceramic_shard.start", 1000.0);
+        items.route("item.pellet.start", 1300.0);
+        assert_eq!(items.route(sound, 1450.0), sound, "the next item supersedes an interrupted throw");
+    }
+
+    #[test]
+    fn firecracker_and_umbrella_play_once_on_their_own_sound() {
+        let mut cues = super::SoundCues::default();
+        assert_eq!(cues.route("s000300001", 0.0), "s000300001");
+        cues.route("prosthetic.firecracker.cast", 100.0);
+        assert_eq!(cues.route("s000300001", 145.0), "s000300001", "throw cue");
+        assert_eq!(cues.route("s000300071", 420.0), "prosthetic.firecracker");
+        assert_eq!(cues.route("s000300071", 475.0), "s000300071", "duplicate pop");
+        cues.route("prosthetic.umbrella.open", 1000.0);
+        assert_eq!(cues.route("c000004070", 1050.0), "c000004070");
+        assert_eq!(cues.route("c000004071", 1080.0), "c000004071", "the canopy is still opening");
+        assert_eq!(cues.route("c000004072", 1380.0), "prosthetic.umbrella");
+        assert_eq!(cues.route("c000004072", 1390.0), "c000004072");
+    }
+
+    #[test]
+    fn firecracker_variants_use_their_own_pop_and_pending_time() {
+        let mut cues = super::SoundCues::default();
+        cues.route("prosthetic.firecracker.spring.cast", 100.0);
+        assert_eq!(cues.route("s000300071", 480.0), "prosthetic.firecracker.spring");
+        cues.route("prosthetic.firecracker.long.cast", 1000.0);
+        assert_eq!(cues.route("s000300071", 1300.0), "s000300071");
+        assert_eq!(cues.route("s000300075", 1350.0), "prosthetic.firecracker.long");
+        cues.route("prosthetic.firecracker.purple.cast", 2000.0);
+        cues.route("prosthetic.firecracker.purple.cast", 3050.0);
+        assert_eq!(cues.route("s000304020", 3300.0), "prosthetic.firecracker.purple");
+        assert_eq!(cues.route("s000304020", 3430.0), "s000304020", "first blast continues");
+        assert_eq!(cues.route("s000304020", 4350.0), "prosthetic.firecracker.purple");
+    }
+
+    #[test]
+    fn axe_spins_and_blasts_follow_their_own_cues() {
+        let mut cues = super::SoundCues::default();
+        cues.route("prosthetic.axe.swing", 100.0);
+        assert_eq!(cues.route("c000004321", 1385.0), "c000004321");
+        assert_eq!(cues.route("c000004331", 2400.0), "c000004331");
+
+        assert_eq!(cues.route("prosthetic.axe.upgrade.windup", 3000.0), "prosthetic.axe.swing");
+        assert_eq!(cues.route("c000004321", 4285.0), "prosthetic.axe.spin");
+        assert_eq!(cues.route("c000004331", 5300.0), "prosthetic.axe.spin");
+        assert_eq!(cues.route("c000004331", 5320.0), "c000004331");
+        assert_eq!(cues.route("s000300155", 5650.0), "s000300155");
+
+        assert_eq!(cues.route("prosthetic.axe.sparking.windup", 6000.0), "prosthetic.axe.swing");
+        assert_eq!(cues.route("c000004331", 7165.0), "c000004331", "tap");
+        assert_eq!(cues.route("s000300155", 7330.0), "prosthetic.axe.blast");
+        assert_eq!(cues.route("s000300155", 7370.0), "s000300155");
+
+        cues.route("prosthetic.axe.sparking.windup", 8000.0);
+        assert_eq!(cues.route("c000004321", 9285.0), "prosthetic.axe.spin");
+        assert_eq!(cues.route("c000004331", 10300.0), "prosthetic.axe.spin");
+        assert_eq!(cues.route("s000300155", 10620.0), "prosthetic.axe.blast");
+        cues.route("prosthetic.axe.sparking.windup", 11000.0);
+        assert_eq!(cues.route("s000300155", 14600.0), "s000300155", "expired");
+
+        assert_eq!(cues.route("prosthetic.axe.lazulite.windup", 15000.0), "prosthetic.axe.swing");
+        assert_eq!(cues.route("c000004321", 16285.0), "prosthetic.axe.spin");
+        assert_eq!(cues.route("c000004331", 17300.0), "prosthetic.axe.spin");
+        assert_eq!(cues.route("s000300155", 17645.0), "prosthetic.axe.lazulite.blast");
+        assert_eq!(cues.route("s000300158", 17646.0), "s000300158", "simultaneous extra sound");
+        assert_eq!(cues.route("s000300155", 17648.0), "s000300155", "duplicate");
+        cues.route("prosthetic.axe.lazulite.windup", 18500.0);
+        assert_eq!(cues.route("c000004331", 19665.0), "c000004331", "tap");
+        assert_eq!(cues.route("s000300155", 19845.0), "prosthetic.axe.lazulite.blast");
+    }
+
+    #[test]
+    fn shuriken_tap_impact_requires_a_confirmed_shot_and_enemy_contact() {
+        let mut cues = super::SoundCues::default();
+        assert_eq!(cues.route("z100000103", 100.0), "z100000103");
+        cues.route("prosthetic.shuriken.tap", 300.0);
+        assert_eq!(cues.route("z200000101", 320.0), "z200000101", "no launch yet");
+        assert_eq!(cues.route("c228004001", 340.0), "c228004001");
+        assert_eq!(cues.route("z000000030", 450.0), "z000000030", "scenery is not an enemy");
+        assert_eq!(cues.route("z200000101", 630.0), "prosthetic.shuriken.tap.hit");
+        assert_eq!(cues.route("z100000103", 640.0), "z100000103", "one impact per shot");
+
+        cues.route("prosthetic.shuriken.tap", 1200.0);
+        cues.route("c228004001", 1240.0);
+        assert_eq!(cues.route("z100000103", 1995.0), "z100000103", "the projectile window expired");
+
+        cues.route("prosthetic.shuriken.tap", 2600.0);
+        cues.route("item.ceramic_shard.start", 2630.0);
+        assert_eq!(cues.route("c228004001", 2725.0), "item.ceramic_shard.thrown");
+        assert_eq!(cues.route("z100000103", 2900.0), "z100000103");
+    }
+
+    #[test]
+    fn shuriken_taps_charges_and_follow_up_sounds_route_separately() {
+        let mut cues = super::SoundCues::default();
+        cues.route("prosthetic.shuriken.spin.windup", 100.0);
+        cues.route("prosthetic.shuriken.tap", 420.0);
+        assert_eq!(cues.route("c228004001", 452.0), "c228004001");
+        assert_eq!(cues.route("c000004043", 730.0), "c000004043");
+        assert_eq!(cues.route("s000300088", 890.0), "s000300088");
+
+        cues.route("prosthetic.shuriken.spin.windup", 2000.0);
+        assert_eq!(cues.route("c000004043", 2635.0), "prosthetic.shuriken.charge");
+        assert_eq!(cues.route("s000300088", 2795.0), "prosthetic.shuriken.spin.hit");
+        assert_eq!(cues.route("s000300088", 2970.0), "s000300088");
+
+        cues.route("prosthetic.shuriken.kunai.windup", 4000.0);
+        assert_eq!(cues.route("s100304010", 4620.0), "prosthetic.shuriken.kunai.release");
+        assert_eq!(cues.route("s000304005", 4724.0), "s000304005");
+        cues.route("prosthetic.shuriken.sen.windup", 4850.0);
+        assert_eq!(cues.route("s000304005", 5248.0), "prosthetic.shuriken.kunai.butterflies.charge");
+        assert_eq!(cues.route("s000304005", 5249.0), "s000304005");
+        assert_eq!(cues.route("c000004105", 5490.0), "prosthetic.shuriken.sen.release");
+
+        cues.route("prosthetic.shuriken.kunai.windup", 7000.0);
+        cues.route("prosthetic.shuriken.tap", 7319.0);
+        assert_eq!(cues.route("s100304010", 7390.0), "s100304010");
+        assert_eq!(cues.route("s000304005", 7910.0), "prosthetic.shuriken.kunai.butterflies");
+    }
+
+    #[test]
+    fn raven_travel_and_fire_follow_the_directed_timeline() {
+        use super::RavenTravel;
+        let state = || RavenTravel { blink_at: 0, directed: false, motion_started: false, fire_pending: true };
+        let mut stationary = state();
+        assert_eq!(stationary.sample(389.0, false), None);
+        assert_eq!(stationary.sample(401.0, true), Some("prosthetic.mist_raven.jump"), "late stick input does not turn a stationary blink into travel");
+        assert_eq!(stationary.sample(420.0, false), None);
+        assert_eq!(stationary.sample(1299.0, false), None);
+        assert_eq!(stationary.sample(1300.0, false), Some("prosthetic.mist_raven.fire"));
+        assert_eq!(stationary.sample(1315.0, false), None);
+
+        let mut plain_raven = state();
+        plain_raven.fire_pending = false;
+        assert_eq!(plain_raven.sample(407.0, false), Some("prosthetic.mist_raven.jump"));
+        assert_eq!(plain_raven.sample(1300.0, false), None);
+
+        let mut directed = state();
+        assert_eq!(directed.sample(385.0, true), None);
+        assert_eq!(directed.sample(405.0, false), Some("prosthetic.mist_raven.travel"));
+        assert_eq!(directed.sample(429.0, false), None);
+        assert_eq!(directed.sample(1200.0, false), None);
+        assert_eq!(directed.sample(1299.0, false), None);
+        assert_eq!(directed.sample(1300.0, false), Some("prosthetic.mist_raven.fire"));
+        assert_eq!(directed.sample(1315.0, false), None);
+        let mut stale = state();
+        assert_eq!(stale.sample(1450.0, false), None);
+    }
+
+    #[test]
+    fn mist_ravens_follow_the_blink_and_only_great_feather_arms_one_fire_burst() {
+        let mut cues = super::SoundCues::default();
+        assert_eq!(cues.route("s000303020", 100.0), "s000303020");
+        cues.route("prosthetic.mist_raven.windup", 200.0);
+        assert_eq!(cues.route("s000303020", 526.0), "prosthetic.mist_raven");
+        assert_eq!(cues.route("s000303020", 540.0), "s000303020");
+        assert_eq!(cues.route("s000304056", 930.0), "s000304056");
+
+        cues.route("prosthetic.mist_raven.great.windup", 2000.0);
+        assert_eq!(cues.route("s000304056", 2150.0), "s000304056");
+        assert_eq!(cues.route("s000303020", 2330.0), "prosthetic.mist_raven");
+        assert_eq!(cues.route("s000304056", 2400.0), "s000304056");
+        assert_eq!(cues.route("s000304056", 2720.0), "prosthetic.mist_raven.fire.cue");
+        assert_eq!(cues.route("s000304056", 2824.0), "s000304056");
+        assert_eq!(cues.route("s000304056", 2929.0), "s000304056");
+        cues.route("prosthetic.mist_raven.great.windup", 4000.0);
+        assert_eq!(cues.route("s000303020", 4560.0), "s000303020");
+        assert_eq!(cues.route("s000304056", 4950.0), "s000304056");
+    }
+
+    #[test]
+    fn flame_spear_distinguishes_a_tap_from_a_held_sweep() {
+        let mut cues = super::SoundCues::default();
+        cues.route("prosthetic.spear.flame.prepare", 100.0);
+        assert_eq!(cues.route("c000004053", 130.0), "c000004053", "wind-up");
+        cues.route("prosthetic.spear.flame.thrust_start", 300.0);
+        assert_eq!(cues.route("c000004053", 700.0), "prosthetic.spear.thrust");
+        assert_eq!(cues.route("c000004056", 1150.0), "c000004056", "tap consumes the marker");
+        cues.route("prosthetic.spear.flame.prepare", 2000.0);
+        assert_eq!(cues.route("c000004056", 3055.0), "prosthetic.spear.flame.sweep");
+        assert_eq!(cues.route("c000004056", 3090.0), "c000004056");
+        cues.route("prosthetic.spear.cleave.prepare", 4000.0);
+        assert_eq!(cues.route("c000004056", 5060.0), "prosthetic.spear.cleave.sweep");
+        cues.route("prosthetic.spear.charge.ready", 6000.0);
+        assert_eq!(cues.route("c000004053", 6050.0), "c000004053");
+        assert_eq!(cues.route("c000004053", 6340.0), "prosthetic.spear.charge");
+        assert_eq!(cues.route("c000004053", 6350.0), "c000004053");
+    }
+
+    #[test]
+    fn upgraded_whistle_taps_follow_both_sounds() {
+        let mut cues = super::SoundCues::default();
+        cues.route("prosthetic.whistle.mountain.tap_start", 100.0);
+        assert_eq!(cues.route("s000300201", 420.0), "prosthetic.whistle.mountain.tap");
+        assert_eq!(cues.route("s000300200", 940.0), "prosthetic.whistle.mountain.tap");
+        assert_eq!(cues.route("s000304201", 950.0), "s000304201");
+        assert_eq!(cues.route("s000300200", 1300.0), "s000300200");
+
+        cues.route("prosthetic.whistle.malcontent.tap_start", 1500.0);
+        assert_eq!(cues.route("s000304201", 1820.0), "prosthetic.whistle.malcontent.tap");
+        assert_eq!(cues.route("s000304200", 2340.0), "prosthetic.whistle.malcontent.tap");
+        cues.route("prosthetic.whistle.mountain.tap_start", 2400.0);
+        cues.route("prosthetic.whistle.cast", 2600.0);
+        assert_eq!(cues.route("s000300201", 2920.0), "s000300201");
+    }
+
+    #[test]
+    fn upgraded_whistle_holds_play_one_matching_echo_in_its_window() {
+        let mut cues = super::SoundCues::default();
+        cues.route("prosthetic.whistle.mountain.echo_armed", 100.0);
+        assert_eq!(cues.route("s000300200", 145.0), "s000300200");
+        assert_eq!(cues.route("s000300201", 200.0), "s000300201");
+        cues.route("prosthetic.whistle.malcontent.echo_armed", 3000.0);
+        assert_eq!(cues.route("s000304200", 3045.0), "s000304200");
+        assert_eq!(cues.route("s000304201", 5125.0), "s000304201");
+        assert_eq!(cues.route("s000300200", 5126.0), "s000300200");
+        assert_eq!(cues.route("s000300201", 5127.0), "prosthetic.whistle.mountain.echo");
+        assert_eq!(cues.route("s000300201", 5140.0), "s000300201");
+        assert_eq!(cues.route("s000304201", 8045.0), "prosthetic.whistle.malcontent.echo");
+        cues.route("prosthetic.whistle.malcontent.echo_armed", 9000.0);
+        assert_eq!(cues.route("s000304201", 14600.0), "s000304201");
+    }
+
+    #[test]
     fn state_reports() {
         let sec = qpf() as i64;
         let mut l = Link::default();
@@ -690,7 +1442,21 @@ mod tests {
         assert_eq!((l.number("tool="), l.number("cost="), l.number("emblems=")), (Some(70000), Some(1), Some(12)));
         take(&mut l, "play\t1\t?\ttool=? cost=? emblems=?", 103 * sec);
         assert_eq!(l.number("emblems="), None);
+        take(&mut l, "play\t1\t1\ttool=71200", 103 * sec);
+        assert_eq!(l.r2_profile(104 * sec), Some(71));
+        assert_eq!(l.r2_profile(105 * sec), None);
+        for id in [73000, 73100, 73200, 73300] {
+            take(&mut l, &format!("play\t1\t1\ttool={id}"), 103 * sec);
+            assert_eq!(l.r2_profile(104 * sec), Some(73));
+        }
+        take(&mut l, "play\t1\t1\ttool=76300", 104 * sec);
+        assert_eq!(l.r2_profile(104 * sec), Some(76));
+        for id in [79000, 79100, 79200] {
+            take(&mut l, &format!("play\t1\t1\ttool={id}"), 103 * sec);
+            assert_eq!(l.r2_profile(104 * sec), Some(79));
+        }
         take(&mut l, "idle\t0\t0\t", 104 * sec);
+        assert_eq!(l.r2_profile(104 * sec), None);
         assert_eq!(l.ready(104 * sec), [Ready::No; 2]);
         take(&mut l, "off\t?\t?\t", 105 * sec);
         assert_eq!(l.ready(200 * sec), [Ready::Unknown; 2], "an unknown build is not a closed game");

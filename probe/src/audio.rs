@@ -46,6 +46,46 @@ pub const P_STEP: u32 = 60;
 pub const P_STEP_L: u32 = 61;
 pub const P_STEP_R: u32 = 62;
 pub const P_LAND: u32 = 63;
+pub const P_AXE_SWING: u32 = 64;
+pub const P_AXE_CONTACT: u32 = 65;
+pub const P_FLAME_VENT: u32 = 66;
+pub const P_FLAME_HIT: u32 = 67;
+pub const P_SPEAR_THRUST: u32 = 68;
+pub const P_SPEAR_PULL: u32 = 69;
+pub const P_SPEAR_GRAB: u32 = 70;
+pub const P_SPEAR_IMPACT: u32 = 71;
+pub const P_MIST_RAVEN: u32 = 72;
+pub const P_SABIMARU_SWING: u32 = 73;
+pub const P_SABIMARU_CONTACT: u32 = 74;
+pub const P_SABIMARU_FINISH: u32 = 75;
+pub const P_DIVINE_CHARGE: u32 = 76;
+pub const P_DIVINE_GUST: u32 = 77;
+pub const P_DIVINE_TURN: u32 = 78;
+pub const P_WHISTLE: u32 = 79;
+pub const P_DOUSING_POWDER: u32 = 80;
+pub const P_FIRECRACKER: u32 = 81;
+pub const P_UMBRELLA_OPEN: u32 = 82;
+pub const P_FLAME_SPEAR_SWEEP: u32 = 83;
+pub const P_SACRED_FLAME: u32 = 84;
+pub const P_FIRECRACKER_SPRING: u32 = 85;
+pub const P_FIRECRACKER_LONG: u32 = 86;
+pub const P_FIRECRACKER_PURPLE: u32 = 87;
+pub const P_WHISTLE_ECHO: u32 = 88;
+pub const P_AXE_SPIN: u32 = 89;
+pub const P_AXE_BLAST: u32 = 90;
+pub const P_SPEAR_CHARGE: u32 = 91;
+pub const P_SPEAR_SWEEP: u32 = 92;
+pub const P_MIST_RAVEN_FIRE: u32 = 93;
+pub const P_MIST_RAVEN_TRAVEL: u32 = 94;
+pub const P_MIST_RAVEN_JUMP: u32 = 95;
+pub const P_SHURIKEN_CHARGE: u32 = 96;
+pub const P_SHURIKEN_SPIN: u32 = 97;
+pub const P_KUNAI_RELEASE: u32 = 98;
+pub const P_KUNAI_BUTTERFLIES: u32 = 99;
+pub const P_SEN_RELEASE: u32 = 100;
+pub const P_KUNAI_BUTTERFLIES_CHARGE: u32 = 101;
+pub const P_SHURIKEN_TAP_HIT: u32 = 102;
+const SPEAR_SWEEP_SECONDS: f32 = 1.28;
 /// Recorded samples (mono f32, 48 kHz). Patterns 300 + k play SAMPLE[k].
 pub static SAMPLE: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
 pub const P_SPK_SAMPLE: u32 = 300;
@@ -242,6 +282,244 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
             (tick + push, 0.26)
         }
         P_PROSTHETIC_HIT => ((0.9 * sine(80.0) + 0.35 * rnd()) * decay(0.030), 0.14),
+        P_SHURIKEN_CHARGE => {
+            let duration = 0.21;
+            let phase = TAU * (94.0 * t - 70.0 * t * t);
+            let attack = (t / 0.007).min(1.0);
+            let tail = ((duration - t) / 0.09).clamp(0.0, 1.0);
+            let release = 1.15 * phase.sin() * decay(0.074) + 0.28 * sine(61.0) * decay(0.035);
+            (release.tanh() * attack * tail, duration)
+        }
+        P_SHURIKEN_SPIN => {
+            let duration = 0.47;
+            let tooth = (t % 0.175) / 0.175;
+            let ripple = 0.40 + 0.60 * (TAU * tooth).cos().max(0.0);
+            let attack = (t / 0.008).min(1.0);
+            let tail = ((duration - t) / 0.095).clamp(0.0, 1.0);
+            (0.94 * sine(67.0) * ripple * attack * tail, duration)
+        }
+        P_SHURIKEN_TAP_HIT => {
+            let duration = 0.13;
+            let thump = 1.24 * sine(66.0) * decay(0.040);
+            let tip = 0.40 * sine(135.0) * decay(0.012);
+            let tail = ((duration - t) / 0.04).clamp(0.0, 1.0);
+            ((thump + tip).tanh() * tail, duration)
+        }
+        P_KUNAI_RELEASE => {
+            let duration = 0.18;
+            let edge = 0.42 * sine(124.0) * decay(0.024);
+            let body = 1.08 * sine(73.0) * decay(0.062);
+            let tail = ((duration - t) / 0.06).clamp(0.0, 1.0);
+            ((edge + body).tanh() * tail, duration)
+        }
+        P_KUNAI_BUTTERFLIES | P_KUNAI_BUTTERFLIES_CHARGE => {
+            let duration = if p == P_KUNAI_BUTTERFLIES_CHARGE { 0.86 } else { 0.36 };
+            let beat = (t * 17.0).fract();
+            let downstroke = (-((beat - 0.18) / 0.13).powi(2)).exp();
+            let upstroke = 0.46 * (-((beat - 0.46) / 0.11).powi(2)).exp();
+            let attack = (t / 0.009).min(1.0);
+            let tail = ((duration - t) / 0.12).clamp(0.0, 1.0);
+            let flutter = 0.94 * sine(73.0) + 0.16 * sine(112.0);
+            (flutter * (downstroke + upstroke) * attack * tail, duration)
+        }
+        P_SEN_RELEASE => {
+            let duration = 0.26;
+            let body = 0.92 * sine(63.0) * decay(0.077);
+            let coins = (0.46 * rnd() + 0.40 * sine(107.0)) * (0.64 + 0.36 * sine(31.0)) * decay(0.095);
+            let tail = ((duration - t) / 0.07).clamp(0.0, 1.0);
+            ((body + coins).tanh() * tail, duration)
+        }
+        P_AXE_SWING => {
+            let rise = (t / 0.045).min(1.0);
+            let fall = (1.0 - t / 0.23).max(0.0);
+            (1.1 * sine(59.0) * rise * fall, 0.23)
+        }
+        P_AXE_CONTACT => {
+            let impulse = 1.4 * sine(65.0) + 0.30 * sine(105.0) + 0.20 * rnd();
+            ((impulse * decay(0.045)).tanh(), 0.17)
+        }
+        P_AXE_SPIN => {
+            let duration = 0.43;
+            let phase = TAU * (57.0 * t + 17.0 * t * t);
+            let rise = (t / 0.08).min(1.0);
+            let tail = ((duration - t) / 0.25).clamp(0.0, 1.0);
+            (0.95 * phase.sin() * rise * tail, duration)
+        }
+        P_AXE_BLAST => {
+            let duration = 0.62;
+            let thump = 1.65 * decay(0.085);
+            let ring = 0.50 * decay(0.38);
+            let sparks = 0.28 * rnd() * decay(0.045);
+            let attack = (t / 0.004).min(1.0);
+            let tail = ((duration - t) / 0.14).clamp(0.0, 1.0);
+            ((sine(62.0) * (thump + ring) + sparks).tanh() * attack * tail, duration)
+        }
+        P_FLAME_VENT => {
+            let burst = 0.58 * sine(66.0) + 0.28 * sine(91.0) + 0.25 * rnd();
+            let envelope = (t / 0.004).min(1.0) * decay(0.090);
+            (burst * envelope, 0.28)
+        }
+        P_FLAME_HIT => {
+            let impact = 1.25 * sine(65.0) + 0.35 * sine(95.0) + 0.28 * rnd();
+            ((impact * decay(0.065)).tanh(), 0.24)
+        }
+        P_SPEAR_THRUST => {
+            let snap = 0.55 * sine(130.0) * decay(0.016);
+            let pulse = 1.55 * sine(66.0) * decay(0.075);
+            let tail = ((0.22 - t) / 0.05).clamp(0.0, 1.0);
+            ((snap + pulse).tanh() * tail, 0.22)
+        }
+        P_SPEAR_PULL => {
+            let phase = TAU * (90.0 * t - 100.0 * t * t);
+            let envelope = (t / 0.015).min(1.0) * decay(0.115);
+            let tail = ((0.30 - t) / 0.06).clamp(0.0, 1.0);
+            (phase.sin() * envelope * tail, 0.30)
+        }
+        P_SPEAR_GRAB => {
+            // A quick catch followed by sustained tension as the target is dragged.
+            let catch = 0.7 * sine(88.0) * decay(0.033);
+            let phase = TAU * (78.0 * t - 28.0 * t * t);
+            let rise = (t / 0.028).min(1.0);
+            let fade = ((0.42 - t) / 0.11).clamp(0.0, 1.0);
+            let drag = 0.68 * phase.sin() * rise * fade;
+            ((catch + drag).tanh(), 0.42)
+        }
+        P_SPEAR_IMPACT => {
+            let punch = 1.85 * sine(60.0) * decay(0.065);
+            let snap = 0.55 * sine(145.0) * decay(0.012);
+            let tail = ((0.24 - t) / 0.05).clamp(0.0, 1.0);
+            ((punch + snap).tanh() * tail, 0.24)
+        }
+        P_SPEAR_CHARGE => {
+            let phase = TAU * (59.0 * t + 18.0 * t * t);
+            let attack = (t / 0.012).min(1.0);
+            let tail = ((0.41 - t) / 0.15).clamp(0.0, 1.0);
+            (1.12 * phase.sin().tanh() * attack * tail, 0.41)
+        }
+        P_MIST_RAVEN => {
+            let duration = 0.20;
+            let phase = TAU * (57.0 * t + 105.0 * t * t);
+            let attack = (t / 0.010).min(1.0);
+            let tail = ((duration - t) / 0.14).clamp(0.0, 1.0);
+            let snap = 0.22 * sine(118.0) * decay(0.025);
+            ((0.72 * phase.sin() + snap) * attack * tail, duration)
+        }
+        P_MIST_RAVEN_FIRE => {
+            let duration = 0.50;
+            let attack = (t / 0.012).min(1.0);
+            let tail = ((duration - t) / 0.17).clamp(0.0, 1.0);
+            let flame = sine(64.0) * (0.74 + 0.70 * decay(0.08));
+            let crackle = 0.34 * rnd() * (0.65 + 0.35 * sine(15.0));
+            ((flame + crackle).tanh() * attack * tail, duration)
+        }
+        P_MIST_RAVEN_TRAVEL => {
+            let duration = 0.80;
+            let attack = (t / 0.009).min(1.0);
+            let tail = ((duration - t) / 0.24).clamp(0.0, 1.0);
+            let thump = 1.15 * decay(0.075);
+            let rush = sine(66.0) * (0.84 + thump) + 0.32 * rnd() * decay(0.24);
+            (rush.tanh() * attack * tail, duration)
+        }
+        P_MIST_RAVEN_JUMP => {
+            let duration = 0.45;
+            let phase = TAU * (51.0 * t + 27.0 * t * t);
+            let lift = (t / 0.055).min(1.0);
+            let tail = ((duration - t) / 0.20).clamp(0.0, 1.0);
+            (0.82 * phase.sin() * lift * tail, duration)
+        }
+        P_SABIMARU_SWING => {
+            let phase = TAU * (80.0 * t + 170.0 * t * t);
+            (0.88 * phase.sin() * (t / 0.004).min(1.0) * decay(0.024), 0.085)
+        }
+        P_SABIMARU_CONTACT => {
+            let bite = 1.22 * sine(72.0) * decay(0.030);
+            let edge = 0.40 * sine(144.0) * decay(0.011);
+            ((bite + edge).tanh(), 0.12)
+        }
+        P_SABIMARU_FINISH => {
+            let impact = 1.45 * sine(65.0) * decay(0.052);
+            let edge = 0.50 * sine(140.0) * decay(0.015);
+            ((impact + edge).tanh(), 0.17)
+        }
+        P_DIVINE_CHARGE => {
+            let envelope = (std::f32::consts::PI * (t / 0.27).min(1.0)).sin().powi(2);
+            let phase = TAU * (55.0 * t + 62.0 * t * t);
+            (0.85 * phase.sin() * envelope, 0.27)
+        }
+        P_DIVINE_GUST => {
+            let duration = 1.5;
+            let phase = TAU * (88.0 * t - 11.0 * t * t);
+            let rush = 0.84 * phase.sin() + 0.20 * rnd();
+            let attack = (t / 0.006).min(1.0);
+            let tail = ((duration - t) / 0.22).clamp(0.0, 1.0);
+            let envelope = 0.60 * decay(0.080) + 0.40 * decay(0.90);
+            (rush * attack * envelope * tail, duration)
+        }
+        P_DIVINE_TURN => {
+            let thump = 1.25 * sine(64.0) * decay(0.048);
+            let snap = 0.35 * sine(115.0) * decay(0.012);
+            ((thump + snap).tanh(), 0.16)
+        }
+        P_WHISTLE | P_WHISTLE_ECHO => {
+            let duration = if p == P_WHISTLE_ECHO { 1.35 } else { 0.55 };
+            let attack = (t / 0.018).min(1.0);
+            let taper = ((duration - t) / (duration - 0.39)).clamp(0.0, 1.0);
+            let sweep = t.min(0.55);
+            // Sustain the ending pitch during the extended tail.
+            let phase = TAU * (73.0 * sweep - 13.0 * sweep * sweep + 58.7 * (t - sweep));
+            let breath = 0.88 + 0.12 * sine(9.0);
+            (0.82 * phase.sin() * breath * attack * taper, duration)
+        }
+        P_DOUSING_POWDER => {
+            let scatter = 0.76 * sine(87.0) + 0.42 * rnd();
+            let envelope = (t / 0.005).min(1.0) * decay(0.045);
+            (scatter * envelope, 0.17)
+        }
+        P_FIRECRACKER | P_FIRECRACKER_SPRING | P_FIRECRACKER_LONG | P_FIRECRACKER_PURPLE => {
+            // The low thump keeps the pops perceptible on the DualSense actuators.
+            let (pops, ring, dur): (&[(f32, f32)], f32, f32) = match p {
+                P_FIRECRACKER => (&[(0.0, 1.0), (0.047, 0.80), (0.098, 0.63)], 0.070, 0.23),
+                P_FIRECRACKER_SPRING => (&[(0.0, 0.92), (0.039, 0.80), (0.088, 0.85), (0.148, 0.65), (0.207, 0.46)], 0.085, 0.34),
+                P_FIRECRACKER_LONG => (&[(0.0, 0.92), (0.055, 0.78), (0.12, 0.74), (0.196, 0.67), (0.28, 0.58), (0.37, 0.47)], 0.16, 0.51),
+                _ => (&[(0.0, 1.26), (0.075, 0.77), (0.162, 0.52)], 0.115, 0.32),
+            };
+            let mut crackle = 0.76 * sine(64.0) * decay(ring);
+            for &(at, weight) in pops {
+                let u = t - at;
+                if (0.0..0.11).contains(&u) {
+                    let pop = (TAU * 70.0 * u).sin() + 0.34 * rnd();
+                    crackle += weight * pop * (-u / 0.031).exp();
+                }
+            }
+            let burst_fade = ((dur - t) / 0.025).clamp(0.0, 1.0);
+            let ringout_seconds = if p == P_FIRECRACKER_LONG { 1.40 } else { 0.60 };
+            let duration = dur + ringout_seconds;
+            let ring_attack = ((t - (dur - 0.065)) / 0.065).clamp(0.0, 1.0);
+            let ring_fade = ((duration - t) / ringout_seconds).clamp(0.0, 1.0);
+            let ringout = 0.32 * sine(63.0) * ring_attack * ring_fade;
+            (crackle.tanh() * burst_fade + ringout, duration)
+        }
+        P_UMBRELLA_OPEN => {
+            let lock = 1.30 * sine(65.0) * decay(0.052);
+            let latch = 0.44 * sine(135.0) * decay(0.011);
+            ((lock + latch).tanh(), 0.20)
+        }
+        P_SPEAR_SWEEP | P_FLAME_SPEAR_SWEEP => {
+            let phase = TAU * (74.0 * t - 7.0 * t * t);
+            let attack = (t / 0.022).min(1.0);
+            let body = 0.40 + 0.82 * decay(0.28);
+            let flame = if p == P_FLAME_SPEAR_SWEEP { 0.24 * rnd() * decay(0.52) } else { 0.0 };
+            let tail = ((SPEAR_SWEEP_SECONDS - t) / 0.26).clamp(0.0, 1.0);
+            ((phase.sin() * body + flame).tanh() * attack * tail, SPEAR_SWEEP_SECONDS)
+        }
+        P_SACRED_FLAME => {
+            let phase = TAU * (77.0 * t - 17.0 * t * t);
+            let flame = 1.28 * phase.sin() + 0.42 * sine(103.0) + 0.36 * rnd();
+            let attack = (t / 0.008).min(1.0);
+            let envelope = 0.62 * decay(0.105) + 0.38 * decay(0.24);
+            let tail = ((0.46 - t) / 0.11).clamp(0.0, 1.0);
+            ((flame * attack * envelope).tanh() * tail, 0.46)
+        }
         // Footstep: a short low tick, deliberately small so it never competes with combat.
         P_STEP | P_STEP_L | P_STEP_R => (0.9 * sine(68.0) * decay(0.014) * (t / 0.002).min(1.0), 0.06),
         // Landing: one soft-edged thud with a little body.
@@ -307,8 +585,102 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn butterfly_wingbeats_have_gaps_and_charged_chase_lasts_half_a_second_longer() {
+        let mut noise = 1;
+        for (pattern, duration_ms) in [(P_KUNAI_BUTTERFLIES, 360), (P_KUNAI_BUTTERFLIES_CHARGE, 860)] {
+            let end = duration_ms * 48;
+            assert!(render(pattern, end - 1, &mut noise).is_some());
+            assert!(render(pattern, end + 1, &mut noise).is_none());
+        }
+        let mut peak = |start_ms: u32, end_ms: u32| {
+            (start_ms * 48..end_ms * 48)
+                .map(|frame| render(P_KUNAI_BUTTERFLIES_CHARGE, frame, &mut noise).unwrap().0.abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(peak(65, 77) > 0.45);
+        assert!(peak(101, 110) < 0.12);
+        assert!(peak(715, 740) > 0.45);
+    }
+
+    #[test]
+    fn raven_motion_and_fire_render_for_their_full_durations() {
+        for (pattern, duration_ms) in [(P_MIST_RAVEN_TRAVEL, 800), (P_MIST_RAVEN_JUMP, 450), (P_MIST_RAVEN_FIRE, 500)] {
+            let mut noise = 1;
+            let end = duration_ms * 48;
+            assert!(render(pattern, end - 1, &mut noise).is_some());
+            assert!(render(pattern, end + 1, &mut noise).is_none());
+        }
+    }
+
+    #[test]
+    fn spear_sweeps_keep_vibrating_through_the_recovery() {
+        for pattern in [P_SPEAR_SWEEP, P_FLAME_SPEAR_SWEEP] {
+            let mut noise = 1;
+            let late_peak = (1100 * 48..1130 * 48)
+                .map(|frame| render(pattern, frame, &mut noise).unwrap().0.abs())
+                .fold(0.0, f32::max);
+            assert!(late_peak > 0.18);
+            assert!(render(pattern, 1281 * 48, &mut noise).is_none());
+        }
+    }
+
+    #[test]
+    fn sparking_axe_blast_has_a_strong_impact_and_a_perceptible_tail() {
+        let mut noise = 1;
+        let mut peak = |start_ms: u32, end_ms: u32| {
+            (start_ms * 48..end_ms * 48)
+                .map(|frame| render(P_AXE_BLAST, frame, &mut noise).unwrap().0.abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(peak(4, 30) > 0.9);
+        assert!(peak(400, 450) > 0.15);
+        assert!(render(P_AXE_BLAST, 621 * 48, &mut noise).is_none());
+    }
+
+    #[test]
+    fn whistle_echo_adds_eight_hundred_milliseconds_of_vibration() {
+        let mut noise = 1;
+        let short_end = 550 * 48;
+        let echo_end = 1350 * 48;
+        assert!(render(P_WHISTLE, short_end - 1, &mut noise).is_some());
+        assert!(render(P_WHISTLE, short_end + 1, &mut noise).is_none());
+        assert!(render(P_WHISTLE_ECHO, echo_end - 1, &mut noise).is_some());
+        assert!(render(P_WHISTLE_ECHO, echo_end + 1, &mut noise).is_none());
+        let tail_peak = (950 * 48..980 * 48)
+            .map(|frame| render(P_WHISTLE_ECHO, frame, &mut noise).unwrap().0.abs())
+            .fold(0.0, f32::max);
+        assert!(tail_peak > 0.2);
+    }
+
+    #[test]
+    fn firecracker_tails_have_the_expected_durations() {
+        for (pattern, burst_ms, duration_ms) in [
+            (P_FIRECRACKER, 230, 830),
+            (P_FIRECRACKER_SPRING, 340, 940),
+            (P_FIRECRACKER_LONG, 510, 1910),
+            (P_FIRECRACKER_PURPLE, 320, 920),
+        ] {
+            let end = duration_ms * 48;
+            let mut noise = 1;
+            assert!(render(pattern, end - 1, &mut noise).is_some());
+            assert!(render(pattern, end + 1, &mut noise).is_none());
+            let midpoint_ms = (burst_ms + duration_ms) / 2;
+            let peak = (midpoint_ms * 48..(midpoint_ms + 30) * 48)
+                .map(|frame| render(pattern, frame, &mut noise).unwrap().0.abs())
+                .fold(0.0, f32::max);
+            assert!(peak > 0.12, "the midpoint of the tail still has measurable amplitude");
+        }
+    }
+}
+
 pub struct Stream {
     cmd: Arc<AtomicU64>,
+    divine_gust: Arc<AtomicU64>,
     spk: Arc<AtomicU64>,
     pub pickup_qpc: Arc<AtomicI64>,
     pub glitches: Arc<AtomicU32>,
@@ -321,6 +693,8 @@ pub struct Stream {
 impl Stream {
     pub fn open(mode: Mode) -> Result<Self> {
         let cmd = Arc::new(AtomicU64::new(0));
+        let divine_gust = Arc::new(AtomicU64::new(0));
+        let wind = divine_gust.clone();
         let spk = Arc::new(AtomicU64::new(0));
         let pick = Arc::new(AtomicI64::new(0));
         let gl = Arc::new(AtomicU32::new(0));
@@ -330,13 +704,13 @@ impl Stream {
         let (c, k, p, g, s, a) = (cmd.clone(), spk.clone(), pick.clone(), gl.clone(), stop.clone(), alive.clone());
         let th = std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if let Err(e) = run(mode, &tx, &c, &k, &p, &g, &s) {
+            if let Err(e) = run(mode, &tx, &c, &wind, &k, &p, &g, &s) {
                 let _ = tx.send(Err(e));
             }
             a.store(false, SeqCst);
         });
         match rx.recv().unwrap_or_else(|_| Err(Error::new(E_FAIL, "audio thread died"))) {
-            Ok(desc) => Ok(Self { cmd, spk, pickup_qpc: pick, glitches: gl, desc, stop, alive, th: Some(th) }),
+            Ok(desc) => Ok(Self { cmd, divine_gust, spk, pickup_qpc: pick, glitches: gl, desc, stop, alive, th: Some(th) }),
             Err(e) => {
                 let _ = th.join();
                 Err(e)
@@ -352,8 +726,10 @@ impl Stream {
     }
     /// Same, scaled: 1.0 = as designed. Values above 1 get louder until the output clips.
     pub fn trigger_gain(&self, p: u32, gain: f32) {
-        self.cmd.store((gain.max(0.0).to_bits() as u64) << 32 | p as u64, SeqCst);
+        let command = if p == P_DIVINE_GUST { &self.divine_gust } else { &self.cmd };
+        command.store((gain.max(0.0).to_bits() as u64) << 32 | p as u64, SeqCst);
     }
+
     /// Second voice: controller speaker (channels 1/2), independent of the haptic voice.
     pub fn trigger_speaker(&self, p: u32) {
         self.trigger_speaker_delayed(p, 0);
@@ -373,7 +749,7 @@ impl Drop for Stream {
     }
 }
 
-unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, spk: &AtomicU64, pick: &AtomicI64, gl: &AtomicU32, stop: &AtomicBool) -> Result<()> {
+unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, divine_gust: &AtomicU64, spk: &AtomicU64, pick: &AtomicI64, gl: &AtomicU32, stop: &AtomicBool) -> Result<()> {
     let dev = find_device()?;
     let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let mix = client.GetMixFormat()?;
@@ -439,12 +815,19 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, sp
     let mut svoices: Vec<(u32, i64)> = Vec::with_capacity(8);
     let mut noise = 0x1234_5678u32;
     let mut noise2 = 0x8765_4321u32;
+    let mut wind_noise = 0x3abc_2121u32;
+    let mut wind_voice: Option<(u32, f32)> = None;
     let mut fill = |frames: u32| -> Result<()> {
         let new = cmd.swap(0, SeqCst);
         if new as u32 != 0 {
             pat = new as u32;
             vg = f32::from_bits((new >> 32) as u32);
             pos = 0;
+            pick.store(qpc(), SeqCst);
+        }
+        let wind_cmd = divine_gust.swap(0, SeqCst);
+        if wind_cmd != 0 {
+            wind_voice = Some((0, f32::from_bits((wind_cmd >> 32) as u32)));
             pick.store(qpc(), SeqCst);
         }
         let snew = spk.swap(0, SeqCst);
@@ -456,7 +839,7 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, sp
         }
         let p = rc.GetBuffer(frames)?;
         for f in 0..frames as usize {
-            let (l, r, fr) = match if pat != 0 { render(pat, pos, &mut noise) } else { None } {
+            let (mut l, mut r, fr) = match if pat != 0 { render(pat, pos, &mut noise) } else { None } {
                 Some(v) => {
                     pos += 1;
                     (v.0 * vg, v.1 * vg, v.2)
@@ -466,6 +849,16 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, sp
                     (0.0, 0.0, 0.0)
                 }
             };
+            if let Some((pos, gain)) = wind_voice.as_mut() {
+                match render(P_DIVINE_GUST, *pos, &mut wind_noise) {
+                    Some((wind_l, wind_r, _)) => {
+                        l += wind_l * *gain;
+                        r += wind_r * *gain;
+                        *pos += 1;
+                    }
+                    None => wind_voice = None,
+                }
+            }
             let mut sv = 0.0f32;
             svoices.retain_mut(|(p, pos)| {
                 if *pos < 0 {

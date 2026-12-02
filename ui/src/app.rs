@@ -3,7 +3,7 @@
 use crate::names::{self, Page, PAGES};
 use eframe::egui::{self, Color32, RichText, Ui};
 use probe::cfgfile::{Change, Doc, Store};
-use probe::config::{Config, DEFAULT, PATTERNS};
+use probe::config::{Config, Effect, DEFAULT, PATTERNS};
 use probe::preset::{self, num};
 use probe::serve::{Cmd, Handle, Status};
 use probe::trigctl::Ready;
@@ -19,6 +19,7 @@ pub struct App {
     defaults: Doc,
     dir: PathBuf,
     page: Page,
+    tool_family: Option<usize>,
     st: Status,
     last_poll: Instant,
     last_flush: Instant,
@@ -47,6 +48,7 @@ impl App {
             defaults: Doc::parse(DEFAULT),
             dir,
             page: page.and_then(|p| PAGES.iter().find(|x| x.1 == p)).map_or(Page::Combat, |x| x.0),
+            tool_family: None,
             st: Status::default(),
             last_poll: now,
             last_flush: now,
@@ -166,15 +168,33 @@ impl App {
 
     // ------------------------------------------------------------ pages
 
+    fn tool_filters(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.tool_family.is_none(), "全部").clicked() {
+                self.tool_family = None;
+            }
+            for (index, (family, _)) in names::TOOL_FAMILIES.iter().enumerate() {
+                if ui.selectable_label(self.tool_family == Some(index), *family).clicked() {
+                    self.tool_family = Some(index);
+                }
+            }
+        });
+    }
+
     fn effects(&mut self, ui: &mut Ui, page: Page) {
-        let mut list: Vec<_> = self.cfg.effects.iter().filter(|e| names::group(&e.label, e.pattern) == Some(page)).cloned().collect();
+        let family = if page == Page::Tools { self.tool_family } else { None };
+        let mut list: Vec<_> = self.cfg.effects.iter()
+            .filter(|e| names::group(&e.label, e.pattern) == Some(page))
+            .filter(|e| family.is_none() || names::tool_family(&e.label) == family)
+            .cloned().collect();
         // Sections added by updates sit at the end of the file; here they go where they belong.
         list.sort_by_key(|e| names::order(&e.label));
         ui.horizontal(|ui| {
             ui.spacing_mut().slider_width = 220.0;
             self.slide(ui, "general", "master", "总强度", 0.0..=2.0, 0.05);
             ui.checkbox(&mut self.auto_play, "松开滑块时试震");
-            if ui.button("本页恢复默认").clicked() {
+            let reset_label = if family.is_some() { "本分类恢复默认" } else { "本页恢复默认" };
+            if ui.button(reset_label).clicked() {
                 let mut items = vec![];
                 for e in &list {
                     for k in ["enabled", "strength", "pattern"] {
@@ -188,14 +208,44 @@ impl App {
         if list.is_empty() {
             ui.weak("这里放你在设置文件里自己加的触感，现在还没有。");
         }
+        if page == Page::Tools {
+            for (index, (name, _)) in names::TOOL_FAMILIES.iter().enumerate() {
+                let first = list.iter().position(|e| names::tool_family(&e.label) == Some(index));
+                let last = list.iter().rposition(|e| names::tool_family(&e.label) == Some(index));
+                if let (Some(first), Some(last)) = (first, last) {
+                    ui.add_space(8.0);
+                    ui.strong(*name);
+                    self.effect_rows(ui, page, Some(index), &list[first..=last]);
+                }
+            }
+        } else {
+            self.effect_rows(ui, page, None, &list);
+        }
+        if page == Page::Moves {
+            ui.add_space(8.0);
+            ui.weak("跳跃没有独立的声音，和闪避靠按键区分。");
+        }
+    }
+
+    fn effect_rows(&mut self, ui: &mut Ui, page: Page, family: Option<usize>, list: &[Effect]) {
         let w = (ui.available_width() - 430.0).clamp(120.0, 420.0);
-        egui::Grid::new(("effects", page as u8)).num_columns(5).min_col_width(0.0).spacing([12.0, 10.0]).show(ui, |ui| {
-            for e in &list {
+        egui::Grid::new(("effects", page as u8, family)).num_columns(5).min_col_width(0.0).spacing([12.0, 10.0]).show(ui, |ui| {
+            for e in list {
                 let s = section(&e.label);
                 let on = self.check(ui, &s, "enabled", "");
-                let name = if on { RichText::new(&e.label) } else { RichText::new(&e.label).weak() };
+                let display_name = names::effect_label(&e.label);
+                let label = match (family, display_name.split_once('·')) {
+                    (Some(index), Some((prefix, action))) if prefix == names::TOOL_FAMILIES[index].0 => action,
+                    _ => display_name,
+                };
+                let name = if on { RichText::new(label) } else { RichText::new(label).weak() };
                 ui.spacing_mut().slider_width = w;
                 let l = ui.label(name);
+                let l = if e.label == "琉璃之净火·喷射" {
+                    l.on_hover_text("弹簧式吹火筒、气长吹火筒和琉璃之净火共用此设置")
+                } else {
+                    l
+                };
                 let done = self.bare_slider(ui, &s, "strength", l.id, 0.0..=3.0, 0.05);
                 let mut pattern = e.pattern;
                 egui::ComboBox::from_id_salt((&s, "pattern")).width(118.0).selected_text(names::pattern(PATTERNS.iter().find(|p| p.1 == e.pattern).map_or("none", |p| p.0))).show_ui(ui, |ui| {
@@ -213,10 +263,6 @@ impl App {
                 ui.end_row();
             }
         });
-        if page == Page::Moves {
-            ui.add_space(8.0);
-            ui.weak("跳跃没有独立的声音，和闪避靠按键区分。");
-        }
     }
 
     fn triggers(&mut self, ui: &mut Ui) {
@@ -238,7 +284,10 @@ impl App {
                     }
                     if ui.button("恢复默认").clicked() {
                         let keys = ["enabled", "when", "mode", "start", "end", "strength", "kick_mode", "kick_strength", "kick_freq", "kick_ms"];
-                        let items: Vec<_> = keys.iter().map(|k| (s.to_string(), *k)).collect();
+                        let mut items: Vec<_> = keys.iter().map(|k| (s.to_string(), *k)).collect();
+                        if right {
+                            items.extend(["firecracker_strength", "umbrella_strength", "axe_strength", "divine_strength", "whistle_strength"].map(|key| (s.to_string(), key)));
+                        }
                         self.reset(&items);
                     }
                 });
@@ -264,6 +313,16 @@ impl App {
                     ui.end_row();
                     self.slide(ui, s, "strength", "阻力强度", 0.0..=8.0, 1.0);
                     ui.end_row();
+                    if right && mode == "weapon" {
+                        self.slide(ui, s, "firecracker_strength", "爆竹阻力", 0.0..=8.0, 1.0);
+                        self.slide(ui, s, "umbrella_strength", "机关伞阻力", 0.0..=8.0, 1.0);
+                        ui.end_row();
+                        self.slide(ui, s, "axe_strength", "机关斧最大阻力", 0.0..=8.0, 1.0);
+                        self.slide(ui, s, "divine_strength", "神隐最大阻力", 0.0..=8.0, 1.0);
+                        ui.end_row();
+                        self.slide(ui, s, "whistle_strength", "口哨最大阻力", 0.0..=8.0, 1.0);
+                        ui.end_row();
+                    }
                     ui.label("触发时的反馈");
                     self.choice(ui, s, "kick_mode", names::KICK_MODE, 200.0, "触发时的反馈");
                     self.slide(ui, s, "kick_strength", "反馈强度", 0.0..=8.0, 1.0);
@@ -476,7 +535,7 @@ impl App {
         for (_, t, label) in st.recent.iter().rev().take(20) {
             let ago = probe::ms(now - t) / 1000.0;
             ui.horizontal(|ui| {
-                ui.label(label);
+                ui.label(names::effect_label(label));
                 ui.weak(if ago < 60.0 { format!("{ago:.1} 秒前") } else { format!("{:.0} 分钟前", ago / 60.0) });
             });
         }
@@ -576,7 +635,12 @@ impl eframe::App for App {
             }
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
+            if self.page == Page::Tools {
+                self.tool_filters(ui);
+                ui.separator();
+            }
+            let family = if self.page == Page::Tools { self.tool_family } else { None };
+            egui::ScrollArea::vertical().id_salt(("page", self.page as u8, family)).auto_shrink([false, false]).show(ui, |ui| match self.page {
                 Page::Triggers => self.triggers(ui),
                 Page::Speaker => self.speaker(ui),
                 Page::Presets => self.presets(ui),

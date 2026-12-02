@@ -236,23 +236,22 @@ impl<M: Mem> Sampler<M> {
     /// be submitted per frame, so an id is logged when it starts (new, restarted, or back after
     /// 150 ms) instead of whenever the newest entry differs.
     fn animations(&mut self, t: f64, k: &str, a: u64) {
-        let Some(b) = self.g.bytes::<0xcc>(a + 0x20) else { return };
-        let next = i32_at(&b, 0xc8);
-        if !(0..10).contains(&next) {
+        let Some(ring) = self.g.animation_ring(a) else { return };
+        let next = ring.next();
+        if !(0..AnimationRing::LEN).contains(&next) {
             self.put(t, &format!("{k}.anim"), format!("bad ring index {next}"), Rate::Every);
             return;
         }
-        let (head, ids) = self.anims.entry(k.into()).or_insert_with(|| ((next + 9) % 10, BTreeMap::new()));
+        let (head, ids) = self.anims.entry(k.into()).or_insert_with(|| ((next + AnimationRing::LEN - 1) % AnimationRing::LEN, BTreeMap::new()));
         let mut started = vec![];
         let mut i = *head;
         while i != next {
-            let o = i as usize * 0x14;
-            let (id, to) = (i32_at(&b, o), f32::from_le_bytes(arr(&b, o + 8)));
+            let (id, to) = ring.entry(i);
             match ids.insert(id, (t, to)) {
                 Some((seen, at)) if t - seen < 150.0 && to >= at - 0.001 => {}
                 _ => started.push((id, to)),
             }
-            i = (i + 1) % 10;
+            i = (i + 1) % AnimationRing::LEN;
         }
         *head = next;
         if ids.len() > 64 {

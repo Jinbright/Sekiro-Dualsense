@@ -111,7 +111,7 @@
 3. 玩家指针每次都从入口重新取；核对虚表（PlayerIns RVA `2a2b338`）。
 4. 先只写日志，和音效事件对照，通过后才驱动触觉。
 
-日志版：`cargo build --release -p logger --features memlog`，输出 `sekiro_mem_*.tsv`。发布版不带这个开关，不含任何读内存的代码。
+日志版：`cargo build --release -p logger --features memlog`，输出 `sekiro_mem_*.tsv`。正式构建包含用于反馈的只读状态采样。详细内存日志需要单独启用这个功能。
 
 本机已做的静态核对：exe 哈希；`.rdata` 中 `PlayerIns` 虚表 RVA `2a2b338`，与 RustSekiro 的记录一致；
 另找到 `WorldChrManImp` `2a30058`、`SprjChrActionFlagModule` `2a72158`、`LockTgtManImp` `2a1d678`。

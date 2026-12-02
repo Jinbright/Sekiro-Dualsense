@@ -27,12 +27,33 @@ pub const PAGES: &[(Page, &str)] = &[
     (Page::Live, "实时状态"),
 ];
 
+pub const TOOL_FAMILIES: &[(&str, &[&str])] = &[
+    ("钩绳", &["钩绳·发射", "钩绳·到位"]),
+    ("手里剑", &["手里剑·起手", "手里剑·射出", "手里剑·点按命中", "手里剑·蓄力射出", "手里剑·旋转命中", "幻影苦无·蓄力射出", "幻影苦无·幻影蝶追击", "幻影苦无·蓄力幻影蝶追击", "金钱镖·蓄力撒镖"]),
+    ("爆竹", &["爆竹·发动", "弹簧式爆竹·炸响", "长效火花·炸响", "紫烟火花·炸响"]),
+    ("吹火筒", &["吹火筒·喷射", "吹火筒·命中", "琉璃之净火·喷射"]),
+    ("机关斧", &["机关斧·挥斧", "机关斧·撞击", "机关斧·旋砍", "火镰式机关斧·爆炸", "琉璃斧·爆炸"]),
+    ("雾鸦", &["雾鸦·闪现", "雾鸦·位移", "雾鸦·站定起跳", "神羽雾鸦·火焰"]),
+    ("锈丸", &["锈丸·挥刀", "锈丸·接触", "锈丸·末刀挥刀", "锈丸·末刀接触"]),
+    ("机关伞", &["机关伞·撑开"]),
+    ("神隐", &["神隐·聚风", "神隐·放风", "神隐·转身"]),
+    ("机关长枪", &["机关长枪·突刺", "机关长枪·刺中", "机关长枪·回拉", "机关长枪·拉中", "机关长枪·蓄力突进", "回旋式机关长枪·横扫", "火舌·横扫"]),
+    ("口哨", &["口哨·吹响", "回声口哨·点按", "回声口哨·长按回声", "爱哭鬼·点按", "爱哭鬼·长按回声"]),
+    ("强化通用", &["强化忍义手·通用发动"]),
+];
+
+pub fn tool_family(label: &str) -> Option<usize> {
+    TOOL_FAMILIES.iter().position(|(_, labels)| labels.contains(&label))
+}
+
 /// The page an effect belongs to; `None` = bookkeeping that is not felt.
 pub fn group(label: &str, pattern: u32) -> Option<Page> {
+    if tool_family(label).is_some() {
+        return Some(Page::Tools);
+    }
     Some(match label {
         "弹刀" | "格挡" | "砍中" | "被防住" | "看破" | "忍杀·刺入" | "忍杀·拔刀" | "忍杀·终结" | "闪避" => Page::Combat,
-        "钩绳·发射" | "钩绳·到位" | "手里剑·起手" | "手里剑·射出" => Page::Tools,
-        "喝葫芦" | "药丸" | "月影糖" | "使用道具" => Page::Items,
+        "喝葫芦" | "灭火粉" | "陶片" | "药丸" | "月影糖" | "使用道具" => Page::Items,
         "跳跃" | "落地" | "脚步" => Page::Moves,
         "命中（受击或砍中）" | "忍杀·起手" if pattern == 0 => return None,
         // Added by hand, or by a newer version.
@@ -42,10 +63,21 @@ pub fn group(label: &str, pattern: u32) -> Option<Page> {
 
 /// Position of an effect within its page; unknown ones come last.
 pub fn order(label: &str) -> usize {
+    if let Some(index) = TOOL_FAMILIES.iter().flat_map(|(_, labels)| labels.iter()).position(|name| *name == label) {
+        return index;
+    }
     const O: &[&str] = &[
-        "弹刀", "格挡", "砍中", "被防住", "看破", "忍杀·刺入", "忍杀·拔刀", "忍杀·终结", "闪避", "钩绳·发射", "钩绳·到位", "手里剑·起手", "手里剑·射出", "喝葫芦", "药丸", "月影糖", "使用道具", "跳跃", "落地", "脚步",
+        "弹刀", "格挡", "砍中", "被防住", "看破", "忍杀·刺入", "忍杀·拔刀", "忍杀·终结", "闪避",
+        "喝葫芦", "灭火粉", "陶片", "药丸", "月影糖", "使用道具", "跳跃", "落地", "脚步",
     ];
     O.iter().position(|x| *x == label).unwrap_or(O.len())
+}
+
+pub fn effect_label(label: &str) -> &str {
+    match label {
+        "琉璃之净火·喷射" => "吹火筒·强化喷射",
+        _ => label,
+    }
 }
 
 pub fn pattern(id: &str) -> &str {
@@ -56,6 +88,45 @@ pub fn pattern(id: &str) -> &str {
         "deflect_taps" => "两下脆响",
         "block" => "低沉闷响",
         "block_short" => "短促闷响",
+        "axe_swing" => "机关斧挥动",
+        "axe_contact" => "机关斧撞击",
+        "axe_spin" => "机关斧旋砍",
+        "axe_blast" => "机关斧爆炸",
+        "flame_vent" => "吹火筒喷射",
+        "flame_hit" => "吹火筒命中",
+        "spear_thrust" => "机关长枪突刺",
+        "spear_pull" => "机关长枪回拉",
+        "spear_grab" => "机关长枪拖拽",
+        "spear_impact" => "机关长枪刺中",
+        "spear_charge" => "机关长枪蓄力突进",
+        "spear_sweep" => "回旋式机关长枪横扫",
+        "mist_raven" => "雾鸦闪现",
+        "mist_raven_fire" => "神羽雾鸦火焰",
+        "mist_raven_travel" => "雾鸦位移",
+        "mist_raven_jump" => "雾鸦站定起跳",
+        "shuriken_charge" => "手里剑蓄力射出",
+        "shuriken_spin" => "手里剑连续旋转",
+        "shuriken_tap_hit" => "手里剑点按命中",
+        "kunai_release" => "幻影苦无射出",
+        "kunai_butterflies" => "幻影蝶追击",
+        "kunai_butterflies_charge" => "蓄力幻影蝶追击",
+        "sen_release" => "金钱镖撒出",
+        "sabimaru_swing" => "锈丸挥刀",
+        "sabimaru_contact" => "锈丸接触",
+        "sabimaru_finish" => "锈丸末刀重击",
+        "divine_charge" => "神隐聚风",
+        "divine_gust" => "神隐放风",
+        "divine_turn" => "神隐转身",
+        "whistle" => "口哨持续震动",
+        "whistle_echo" => "口哨长回声",
+        "dousing_powder" => "灭火粉散开",
+        "firecracker" => "爆竹噼啪",
+        "spring_firecracker" => "弹簧式散响",
+        "long_spark" => "长效连响",
+        "purple_fume" => "紫烟重响",
+        "umbrella_open" => "机关伞撑开锁定",
+        "flame_spear_sweep" => "火舌横扫",
+        "sacred_flame" => "琉璃之净火喷射",
         "slash" => "咬入拖曳",
         "slash_heavy" => "一下重击",
         "clash" => "硬碰回弹",
@@ -160,10 +231,26 @@ mod tests {
                 None => assert_eq!(e.pattern, 0, "{} would be hidden", e.label),
             }
         }
-        assert_eq!(n, 20);
-        assert!(c.effects.iter().filter(|e| group(&e.label, e.pattern).is_some()).all(|e| order(&e.label) < 20));
+        assert_eq!(n, 66);
+        assert!(c.effects.iter().filter(|e| group(&e.label, e.pattern).is_some()).all(|e| order(&e.label) < n));
         assert_eq!(group("我自己加的", 5), Some(Page::Other));
         assert_eq!(group("忍杀·起手", 5), Some(Page::Other), "given a waveform it becomes a real effect");
+    }
+
+    #[test]
+    fn every_tool_effect_appears_in_exactly_one_family() {
+        let cfg = Config::parse(DEFAULT);
+        let mut seen = std::collections::HashSet::new();
+        for (index, (_, labels)) in TOOL_FAMILIES.iter().enumerate() {
+            assert!(!labels.is_empty());
+            for label in *labels {
+                assert!(seen.insert(label));
+                assert_eq!(tool_family(label), Some(index));
+                assert!(cfg.effects.iter().any(|effect| effect.label == *label));
+            }
+        }
+        assert_eq!(tool_family("琉璃之净火·喷射"), tool_family("吹火筒·喷射"));
+        assert_eq!(tool_family("火舌·横扫"), tool_family("机关长枪·突刺"));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::cfgfile::{Change, Doc};
 use crate::config::DEFAULT;
 
 const EFFECT_KEYS: &[&str] = &["enabled", "strength", "pattern"];
-const TRIGGER_KEYS: &[&str] = &["enabled", "when", "mode", "start", "end", "strength", "kick_mode", "kick_strength", "kick_freq", "kick_ms"];
+const TRIGGER_KEYS: &[&str] = &["enabled", "when", "mode", "start", "end", "strength", "kick_mode", "kick_strength", "kick_freq", "kick_ms", "firecracker_strength", "umbrella_strength", "axe_strength", "divine_strength", "whistle_strength"];
 
 fn keys(section: &str) -> &'static [&'static str] {
     if section.starts_with("effect:") {
@@ -84,7 +84,7 @@ pub fn builtin(name: &str) -> Option<String> {
                 d.set(&s, "strength", &num((v * scale).clamp(0.0, 3.0)));
             }
         } else if s.starts_with("trigger:") {
-            for k in ["strength", "kick_strength"] {
+            for k in ["strength", "kick_strength", "firecracker_strength", "umbrella_strength", "axe_strength", "divine_strength", "whistle_strength"] {
                 if let Some(v) = get(&d, k) {
                     d.set(&s, k, &format!("{}", (v as i32 + trigger).clamp(1, 8)));
                 }

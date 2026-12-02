@@ -39,7 +39,7 @@ probe feel              离线试几种触感（不用开游戏）
 probe energy            加速度计比较各触感强度
 probe sweep             扫频，看马达响应
 probe latency / latdiag 触觉延迟与拆分
-probe replay <日志>     用日志离线检查判据（不出触感）
+probe replay <日志>     离线检查音效和义手事件，支持游戏日志与伴随程序 session.tsv（不出触感）
 probe pulse <事件> <次> 给正在运行的伴随程序发测试事件
 probe triggers test|off 试 / 关自适应扳机
 probe record / rank     录制并挑选游戏弹刀声（仅供自己使用）

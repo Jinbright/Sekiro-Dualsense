@@ -11,9 +11,9 @@ $userHome = $env:USERPROFILE
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userHome '.cargo' }
 $env:RUSTFLAGS = "--remap-path-prefix=$PSScriptRoot=. --remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$userHome=~"
 
-cargo build --release
+cargo build --locked --release --workspace
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-cargo test --release
+cargo test --locked --release --workspace
 if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
 
 $out = Join-Path $PSScriptRoot 'dist'
@@ -29,7 +29,7 @@ Copy-Item (Join-Path $rel 'probe.exe') (Join-Path $out 'probe.exe')
 Copy-Item (Join-Path $rel 'Sekiro-Dualsense.exe') (Join-Path $out 'Sekiro-Dualsense.exe')
 Copy-Item (Join-Path $rel 'xinput1_3.dll') (Join-Path $game 'xinput1_3.dll')
 Copy-Item 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'CHANGELOG.md' $out
-Copy-Item 'docs\*.md' $docs
+Copy-Item 'docs\DEVELOPMENT.md', 'docs\EVENTS.md', 'docs\MEMORY.md', 'docs\PROSTHETICS.md' $docs
 Copy-Item 'tools\record-sound.cmd' $out
 & (Join-Path $PSScriptRoot 'tools\licenses.ps1') (Join-Path $out 'THIRD_PARTY_LICENSES.txt')
 

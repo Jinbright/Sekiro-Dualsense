@@ -294,6 +294,7 @@ pub struct Pad {
     h: isize,
     out_len: usize,
     alive: Arc<AtomicBool>,
+    left_stick_active: Arc<AtomicBool>,
     th: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -327,6 +328,8 @@ impl Pad {
         let (hv, len) = (h.0 as isize, c.InputReportByteLength as usize);
         let alive = Arc::new(AtomicBool::new(true));
         let a = alive.clone();
+        let left_stick_active = Arc::new(AtomicBool::new(false));
+        let stick = left_stick_active.clone();
         let th = std::thread::spawn(move || unsafe {
             let h = HANDLE(hv as *mut _);
             let ev = match CreateEventW(None, true, false, None) {
@@ -345,6 +348,10 @@ impl Pad {
                 if r[0] != 0x01 {
                     continue;
                 }
+                // USB report 0x01 carries the left-stick axes in bytes 1 and 2.
+                let x = i32::from(r[1]) - 128;
+                let y = i32::from(r[2]) - 128;
+                stick.store(x * x + y * y >= 28 * 28, SeqCst);
                 if let Some(c) = &ctl {
                     // bytes 5/6 are the analog L2/R2 positions
                     let [rt, lt] = c.update([r[6], r[5]], crate::qpc());
@@ -361,7 +368,11 @@ impl Pad {
             let _ = CloseHandle(ev);
             a.store(false, SeqCst);
         });
-        Ok(Pad { h: h.0 as isize, out_len: c.OutputReportByteLength as usize, alive, th: Some(th) })
+        Ok(Pad { h: h.0 as isize, out_len: c.OutputReportByteLength as usize, alive, left_stick_active, th: Some(th) })
+    }
+
+    pub fn left_stick_active(&self) -> bool {
+        self.alive() && self.left_stick_active.load(SeqCst)
     }
 
     /// False once the controller has gone away.
