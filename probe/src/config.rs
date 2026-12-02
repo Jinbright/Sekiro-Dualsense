@@ -34,6 +34,9 @@ pub struct Effect {
     pub min_gap_ms: f64,
     /// Higher wins: an effect never interrupts one of higher priority that is still playing.
     pub priority: i32,
+    /// Stay silent for `quiet_ms` after this event ("" = never).
+    pub quiet_after: String,
+    pub quiet_ms: f64,
     /// Alternate the left and right actuator on each repeat (footsteps).
     pub alternate: bool,
 }
@@ -107,6 +110,10 @@ pub const PATTERNS: &[(&str, u32)] = &[
 
 pub const DEFAULT: &str = include_str!("default.cfg");
 
+/// Wolf himself was hit (flesh). Checked against the memory log: 22 of 22 with a hit on him.
+pub const PLAYER_HIT: &str = "s000220101";
+const QUIET_MS: f64 = 1200.0;
+
 /// Default `[effect:...]` / `[trigger:...]` sections, with the comment lines above them, that the
 /// file does not have yet. Everything the user already has is left alone.
 fn missing_sections(have: &str) -> String {
@@ -146,6 +153,11 @@ fn pattern_id(name: &str) -> u32 {
 
 impl Effect {
     /// `c0000020*` style names match any suffix.
+    /// Should it stay silent now, given when each event was last heard?
+    pub fn quiet(&self, heard: &std::collections::HashMap<String, i64>, now: i64, ms: impl Fn(i64) -> f64) -> bool {
+        !self.quiet_after.is_empty() && self.quiet_ms > 0.0 && heard.get(&self.quiet_after).is_some_and(|t| ms(now - t) <= self.quiet_ms)
+    }
+
     pub fn matches(&self, name: &str) -> bool {
         self.events.iter().any(|x| match x.strip_suffix('*') {
             Some(p) => name.starts_with(p),
@@ -238,6 +250,8 @@ impl Config {
                         min_gap_ms: 100.0,
                         priority: 1,
                         alternate: false,
+                        quiet_after: String::new(),
+                        quiet_ms: -1.0,
                     });
                 } else if let Some(side) = section.strip_prefix("trigger:") {
                     triggers.push(Trigger {
@@ -278,6 +292,8 @@ impl Config {
                     "button_ms" => e.button_ms = num.unwrap_or(600.0),
                     "min_gap_ms" => e.min_gap_ms = num.unwrap_or(100.0),
                     "priority" => e.priority = num.unwrap_or(1.0) as i32,
+                    "quiet_after" => e.quiet_after = v.into(),
+                    "quiet_ms" => e.quiet_ms = num.unwrap_or(0.0).clamp(0.0, 10_000.0),
                     "alternate" => e.alternate = v == "yes",
                     _ => {}
                 }
@@ -328,6 +344,18 @@ impl Config {
             }
         }
         // A broken edit must never leave the player with no effects at all.
+        for e in &mut effects {
+            // The game's own vibration (when Wolf is hit) goes through another mode of the
+            // controller, and every effect we play switches it back to ours, cutting the hit short.
+            // Light effects (priority 0, such as footsteps while he staggers back) keep away from it,
+            // also in settings files written before this rule existed.
+            if e.quiet_after.is_empty() && e.quiet_ms < 0.0 && e.priority <= 0 {
+                e.quiet_after = PLAYER_HIT.into();
+            }
+            if e.quiet_ms < 0.0 {
+                e.quiet_ms = QUIET_MS;
+            }
+        }
         if !effects.is_empty() {
             self.effects = effects;
             self.triggers = triggers;
@@ -391,6 +419,35 @@ mod tests {
         assert!(add.contains("[effect:被防住]") && add.matches('[').count() == 1, "{add}");
         assert!(!add.contains("1.7") && !add.contains("0.4"));
         assert!(missing_sections(DEFAULT).is_empty());
+    }
+
+    #[test]
+    fn light_effects_keep_quiet_after_a_hit_even_in_old_files() {
+        let step = |text: &str| Config::parse(text).effects.into_iter().find(|e| e.label == "脚步").unwrap();
+        let d = step(DEFAULT);
+        assert_eq!((d.quiet_after.as_str(), d.quiet_ms), (PLAYER_HIT, 1200.0));
+        // A file from 0.2.0 has neither key: the rule still applies.
+        let old = DEFAULT.replace("quiet_after = s000220101\n", "").replace("quiet_ms = 1200\n", "");
+        assert!(!old.contains("quiet_after = ") && !old.contains("quiet_ms = "));
+        assert_eq!((step(&old).quiet_after.as_str(), step(&old).quiet_ms), (PLAYER_HIT, 1200.0));
+        // Switched off by hand, or set longer.
+        assert_eq!(step(&DEFAULT.replace("quiet_ms = 1200", "quiet_ms = 0")).quiet_ms, 0.0);
+        assert_eq!(step(&DEFAULT.replace("quiet_ms = 1200", "quiet_ms = 2500")).quiet_ms, 2500.0);
+        // Effects that matter are never silenced by default.
+        let c = Config::parse(DEFAULT);
+        assert!(c.effects.iter().filter(|e| e.priority >= 1).all(|e| e.quiet_after.is_empty()));
+    }
+
+    #[test]
+    fn quiet_window() {
+        let e = Config::parse(DEFAULT).effects.into_iter().find(|e| e.label == "脚步").unwrap();
+        let ms = |t: i64| t as f64;
+        let mut heard = std::collections::HashMap::new();
+        assert!(!e.quiet(&heard, 5000, ms));
+        heard.insert(PLAYER_HIT.to_string(), 1000);
+        assert!(e.quiet(&heard, 1035, ms), "the step 35 ms after the hit");
+        assert!(e.quiet(&heard, 2200, ms));
+        assert!(!e.quiet(&heard, 2201, ms));
     }
 
     #[test]

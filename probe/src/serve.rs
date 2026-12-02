@@ -363,8 +363,9 @@ impl Engine {
                 && self.button_ok(&e.needs_button, e.button_ms, now)
                 && self.fired.get(&e.label).map_or(true, |t| ms(now - t) >= e.min_gap_ms)
                 && (e.after.is_empty() || self.heard.get(&e.after).map_or(false, |t| ms(now - t) <= e.after_ms))
+                && !e.quiet(&self.heard, now, ms)
         });
-        if self.cfg.effects.iter().any(|e| e.after == name) || self.cfg.triggers.iter().any(|t| t.after == name) {
+        if self.cfg.effects.iter().any(|e| e.after == name || e.quiet_after == name) || self.cfg.triggers.iter().any(|t| t.after == name) {
             self.heard.insert(name.to_string(), now);
         }
         for t in self.cfg.triggers.clone() {
@@ -654,11 +655,12 @@ pub fn replay() {
                 && e.needs_button.is_empty()
                 && fired.get(&e.label).map_or(true, |f| t - f >= e.min_gap_ms)
                 && (e.after.is_empty() || heard.get(&e.after).map_or(false, |h| t - h <= e.after_ms))
+                && !(e.quiet_after.len() > 0 && e.quiet_ms > 0.0 && heard.get(&e.quiet_after).is_some_and(|h| t - h <= e.quiet_ms))
         }) {
             fired.insert(e.label.clone(), t);
             println!("{:.1}\t{}", t / 1000.0, e.label);
         }
-        if cfg.effects.iter().any(|e| e.after == name) {
+        if cfg.effects.iter().any(|e| e.after == name || e.quiet_after == name) {
             heard.insert(name.into(), t);
         }
     }
