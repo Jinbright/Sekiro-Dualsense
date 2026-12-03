@@ -672,6 +672,7 @@ fn run(send: &impl Fn(&str)) {
     let mut last_cast = None;
     let mut items = QuickItemStarts::default();
     let (mut last, mut sent_at) = (String::new(), f64::MIN);
+    let mut contact = ContactReport::default();
     loop {
         let clock = crate::qpc();
         let t = crate::ms(clock);
@@ -789,7 +790,49 @@ fn run(send: &impl Fn(&str)) {
         if let Some(action) = activation {
             send(&format!("A\t{clock}\t{action}"));
         }
-        std::thread::sleep(Duration::from_millis(if f.is_some() { 8 } else { 100 }));
+        // Contact can clear inside one frame. Sample just this field between the existing
+        // state updates, keeping inventory and animation reads on their original cadence.
+        if let Some(player) = player.as_ref() {
+            let until = std::time::Instant::now() + Duration::from_millis(8);
+            loop {
+                let touching = w.g.i32(player.flags + 0x58).map(|flags| flags & 0x10 != 0);
+                contact.sample(crate::qpc(), Some(player.chr), touching, send);
+                let remaining = until.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            }
+        } else {
+            contact.sample(crate::qpc(), None, None, send);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[derive(Default)]
+struct ContactReport {
+    player: Option<u64>,
+    previous: Option<bool>,
+    last_report: Option<i64>,
+}
+
+impl ContactReport {
+    fn sample(&mut self, at: i64, player: Option<u64>, touching: Option<bool>, send: &impl Fn(&str)) {
+        let was_ready = self.previous.is_some();
+        let same_player = self.player == player;
+        let edge = same_player && self.previous == Some(false) && touching == Some(true);
+        self.previous = touching;
+        self.player = player;
+        let status = match touching {
+            None if was_ready => "off",
+            Some(_) if edge => "edge",
+            Some(_) if !was_ready || !same_player => "reset",
+            Some(_) if self.last_report.is_none_or(|last| crate::ms(at - last) >= 200.0) => "ready",
+            _ => return,
+        };
+        self.last_report = Some(at);
+        send(&format!("C\t{at}\t{status}"));
     }
 }
 

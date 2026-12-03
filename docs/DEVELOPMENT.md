@@ -40,7 +40,7 @@ probe feel              离线试几种触感（不用开游戏）
 probe energy            加速度计比较各触感强度
 probe sweep             扫频，看马达响应
 probe latency / latdiag 触觉延迟与拆分
-probe replay <日志>     离线检查音效、义手和快捷道具判定，支持游戏日志与伴随程序 session.tsv（不出触感）
+probe replay <日志>     离线检查战斗、义手和快捷道具判定，支持游戏日志与伴随程序 session.tsv（不出触感）
 probe pulse <事件> <次> 给正在运行的伴随程序发测试事件
 probe triggers test|off 试 / 关自适应扳机
 probe record / rank     录制并挑选游戏弹刀声（仅供自己使用）
@@ -48,7 +48,7 @@ probe record / rank     录制并挑选游戏弹刀声（仅供自己使用）
 
 ## 采样与验证
 
-标准伴随程序生成 `session.tsv`。它记录游戏音效、动作标记、装备状态和手柄按键变化。对照 [事件表](EVENTS.md) 查找触发条件。
+标准伴随程序生成 `session.tsv`。它记录游戏音效、动作标记、装备状态、手柄按键变化和玩家攻击接触变化。对照 [事件表](EVENTS.md) 查找触发条件。
 
 需要对照底层动画或接触标记时，可用短 `CARGO_TARGET_DIR` 构建诊断 DLL：
 
@@ -65,6 +65,8 @@ cargo build --locked --release -p logger --features memlog
 `selected` 表示按当前配置入选，`recorded` 是原日志记录的入选标签。`suppressed` 表示已识别起手，通用规则让位给专用规则。
 `no-release-cue` 表示该次起手没有匹配到预期的释放音效，
 `insufficient-input` 表示缺少可用的 `BTN` 记录。回放也使用记录的按键沿区分普通动作和冲刺跳跃。实时播放优先级与物理手感仍需实机确认。
+
+战斗回放也读取 `C` 行。`edge` 表示玩家攻击接触位的新变化，`ready` 表示采样仍有效，`reset` 和 `off` 表示重置和结束采样。傀儡术施放后的归属判断在实时和回放中使用同一套配对规则。旧日志缺少 `C` 行时沿用挥刀音效和按键推断。
 
 DLL 转发和 FMOD 挂钩可另用离线自检：
 

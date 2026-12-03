@@ -6,7 +6,7 @@
 > 非官方、粉丝制作的 mod，与 FromSoftware、Activision、Sony 没有任何关系，相关商标归各自所有者。
 > 本仓库**不包含任何游戏文件或游戏音频**。
 
-**当前版本为 0.4.0。** 实机测试覆盖 Windows、游戏 1.06 和 USB 有线 DualSense。
+**当前版本为 0.5.0。** 实机测试覆盖 Windows、游戏 1.06 和 USB 有线 DualSense。
 
 ## 功能
 
@@ -14,7 +14,7 @@
 
 | 类别 | 触感 |
 |---|---|
-| 战斗 | 弹刀、格挡、砍中、被防住（砍在敌人防御上）、看破、忍杀（刺入 / 拔刀 / 终结）、闪避 |
+| 战斗 | 弹刀、格挡、砍中、被防住、被敌人弹开、看破、忍杀（刺入 / 落下刺入 / 拔刀 / 终结）、血烟术、傀儡术、血刀术、闪避 |
 | 工具 | 钩绳（发射 / 到位）与十种忍义手家族，包括蓄力、旋砍、位移、横扫、追击和回声等变体动作 |
 | 道具 | 伤药葫芦和三种抗性葫芦、解毒粉、灭火粉、驱怖粉、药丸、五种糖、陶片、油和灰烬团，以及通用道具轻震 |
 | 移动 | 跳跃、落地、脚步（左右交替，不区分真实左右脚） |
@@ -103,6 +103,6 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读
 
 An unofficial, fan-made mod that gives *Sekiro: Shadows Die Twice* (PC) real DualSense **haptics**, **adaptive triggers** and a **controller-speaker** deflect sound. Wired USB only, tested on game version 1.06 with one PC and one controller. Contains no game files or game audio.
 
-How it works: a small `xinput1_3.dll` proxy hooks FMOD *in memory only* and reports which sound events play, and on the one known game build reads (never writes) whether the grapple and the prosthetic tool can be used; a separate program (`Sekiro-Dualsense.exe`, with a settings window, or the command line `companion.exe`) turns those into haptics. The game executable is never patched, and removing the DLL undoes everything. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) to build it and [docs/EVENTS.md](docs/EVENTS.md) for how each action is identified.
+The `xinput1_3.dll` proxy reports FMOD sound events. On the supported game build it also reads grapple and prosthetic availability, player action state, and attack contacts. `Sekiro-Dualsense.exe` provides the settings window and plays the effects. `companion.exe` is the command-line alternative. Version 0.5.0 adds feedback for Bloodsmoke, Puppeteer, Bestowal, and plunging deathblows, with player contact checks to reduce feedback from nearby fights after Puppeteer. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for build instructions and [docs/EVENTS.md](docs/EVENTS.md) for trigger details.
 
 Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).

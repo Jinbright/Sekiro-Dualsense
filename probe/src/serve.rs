@@ -415,6 +415,7 @@ impl JumpCues {
 
 #[derive(Default)]
 struct SoundCues {
+    enemy_clash_at: Option<f64>,
     axe: Option<PendingAxe>,
     whistle_tap: Option<(Whistle, f64)>,
     whistle_echoes: VecDeque<(Whistle, f64)>,
@@ -456,6 +457,11 @@ impl SoundCues {
             return effect;
         }
         match name {
+            "z199999980" => self.enemy_clash_at = Some(now_ms),
+            "z999999980" => self.enemy_clash_at = None,
+            "s000030202" if self.enemy_clash_at.is_some_and(|t| (0.0..=100.0).contains(&(now_ms - t))) => {
+                return "combat.enemy_deflect";
+            }
             "prosthetic.axe.swing" => self.axe = None,
             "prosthetic.axe.upgrade.windup" | "prosthetic.axe.sparking.windup" | "prosthetic.axe.lazulite.windup" => {
                 let blast = match name {
@@ -755,9 +761,206 @@ struct RuleHistory {
     heard: HashMap<String, i64>,
     buttons: ButtonHistory,
     generic_item_feedback: Option<i64>,
+    deathblow: LongDeathblow,
+    puppeteer_at: Option<f64>,
+    sword_swing_at: Option<f64>,
+    contact: PlayerContact,
+    emblems: Option<i32>,
+}
+
+#[derive(Default)]
+struct PlayerContact {
+    last_report: Option<f64>,
+    pending: VecDeque<f64>,
+}
+
+impl PlayerContact {
+    const MATCH_MS: f64 = 120.0;
+
+    fn observe(&mut self, name: &str, at: f64) -> bool {
+        if self.last_report.is_some_and(|last| at < last) {
+            return false;
+        }
+        match name {
+            "off" => *self = Self::default(),
+            "reset" | "ready" | "edge" => {
+                self.last_report = Some(at);
+                self.pending.retain(|edge| at - edge <= Self::MATCH_MS && name != "reset");
+                if name == "edge" && self.pending.back() != Some(&at) {
+                    self.pending.push_back(at);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn claim(&mut self, at: f64) -> Option<bool> {
+        self.last_report.filter(|last| (-10.0..=500.0).contains(&(at - last)))?;
+        self.pending.retain(|edge| at - edge <= Self::MATCH_MS);
+        Some(self.pending.iter().position(|edge| (-10.0..=Self::MATCH_MS).contains(&(at - edge)))
+            .and_then(|i| self.pending.remove(i)).is_some())
+    }
+}
+
+const DEATHBLOW_START: &str = "c999999991";
+const DEATHBLOW_RIP: &str = "s000220500";
+const NORMAL_DEATHBLOW_MS: f64 = 2600.0;
+// Bystander contacts continued through 64.7 seconds in the latest playtest.
+const PUPPETEER_CONTACT_WINDOW_MS: f64 = 75_000.0;
+
+// Some long animations play the same blade-out sound twice, each with its own
+// preceding blade motion. Other actions also use that sound by itself.
+#[derive(Default)]
+struct LongDeathblow {
+    start: Option<f64>,
+    special: bool,
+    blade: Option<f64>,
+    plunge: Plunge,
+    rear_stab: bool,
+    early_rip: bool,
+    ninjutsu_start: Option<f64>,
+    ninjutsu_spend: Option<(f64, &'static str)>,
+    puppet_cast: Option<f64>,
+}
+
+#[derive(Default, PartialEq)]
+enum Plunge {
+    #[default]
+    None,
+    Falling,
+    Cutting,
+    Landed,
+}
+
+impl LongDeathblow {
+    fn route<'a>(&mut self, name: &'a str, at: f64) -> (&'a str, bool) {
+        if name == DEATHBLOW_START {
+            *self = Self { start: Some(at), ..Self::default() };
+            return (name, false);
+        }
+        let Some(start) = self.start else { return (name, false) };
+        let elapsed = at - start;
+        if elapsed > 4600.0 {
+            *self = Self::default();
+            return (name, false);
+        }
+        match name {
+            "s000229500" if (850.0..=930.0).contains(&elapsed) => self.rear_stab = true,
+            // The follow-up has its own confirmation sounds. Its initial stab can use
+            // either timing, so the ordinary rear-withdrawal gate does not apply here.
+            "c999999990" if (850.0..=1800.0).contains(&elapsed) => {
+                self.ninjutsu_start = Some(at);
+                if let Some(effect) = self.ninjutsu_preview() {
+                    return (effect, false);
+                }
+            }
+            "combat.ninjutsu.check" => {
+                if let Some(effect) = self.ninjutsu_preview() {
+                    return (effect, false);
+                }
+            }
+            "s000300102" if self.ninjutsu_start.is_some_and(|t| (0.0..=100.0).contains(&(at - t))) => self.puppet_cast = Some(at),
+            "c000004181" if self.puppet_cast.is_some_and(|t| (550.0..=850.0).contains(&(at - t))) => {
+                self.puppet_cast = None;
+                self.ninjutsu_start = None;
+                return ("combat.puppeteer", false);
+            }
+            "c000004172" if self.rear_stab && self.ninjutsu_start.is_none() && self.puppet_cast.is_none()
+                && !self.early_rip && (1430.0..=1560.0).contains(&elapsed) => {
+                self.early_rip = true;
+                return (DEATHBLOW_RIP, false);
+            }
+            DEATHBLOW_RIP if self.early_rip && (1430.0..=NORMAL_DEATHBLOW_MS).contains(&elapsed) => {
+                return ("combat.deathblow.rip_duplicate", false);
+            }
+            "s000310262" if (0.0..=NORMAL_DEATHBLOW_MS).contains(&elapsed) => self.special = true,
+            "c000006001" if (300.0..=680.0).contains(&elapsed) => self.plunge = Plunge::Falling,
+            "c000004310" if self.plunge == Plunge::Falling && (850.0..=1250.0).contains(&elapsed) => self.plunge = Plunge::Cutting,
+            // Plunging contact can use either blade sound. The preceding motion distinguishes
+            // it from a standing stab and from the later withdrawal.
+            "s000229500" | DEATHBLOW_RIP if matches!(self.plunge, Plunge::Cutting | Plunge::Landed) && (1200.0..=1600.0).contains(&elapsed) => {
+                self.plunge = Plunge::Landed;
+                return ("combat.plunge.impact", false);
+            }
+            "c000004172" if self.plunge == Plunge::Landed && (2450.0..=3050.0).contains(&elapsed) => self.blade = Some(at),
+            "c000004172" | "c000004174" if self.special && elapsed >= 0.0 => self.blade = Some(at),
+            DEATHBLOW_RIP => {
+                let blade = self.blade.take();
+                let late_rip = elapsed > NORMAL_DEATHBLOW_MS && blade.is_some_and(|t| (0.0..=220.0).contains(&(at - t)));
+                return (name, late_rip);
+            }
+            _ => {}
+        }
+        (name, false)
+    }
+
+    fn ninjutsu_preview(&mut self) -> Option<&'static str> {
+        let start = self.ninjutsu_start?;
+        let (spent, effect) = self.ninjutsu_spend?;
+        if !(-300.0..=500.0).contains(&(spent - start)) {
+            return None;
+        }
+        self.ninjutsu_start = None;
+        self.ninjutsu_spend = None;
+        self.puppet_cast = None;
+        Some(effect)
+    }
 }
 
 impl RuleHistory {
+    fn leave_world(&mut self) {
+        self.deathblow = LongDeathblow::default();
+        self.puppeteer_at = None;
+        self.sword_swing_at = None;
+        self.contact = PlayerContact::default();
+        self.emblems = None;
+        self.heard.remove(DEATHBLOW_START);
+        self.generic_item_feedback = None;
+    }
+
+    fn observe_emblems(&mut self, current: Option<i32>, at: f64) -> bool {
+        let previous = std::mem::replace(&mut self.emblems, current);
+        let effect = match previous.zip(current).map(|(before, after)| before.saturating_sub(after)) {
+            Some(6) => "combat.bloodsmoke",
+            Some(7) => "combat.bestowal",
+            _ => return false,
+        };
+        self.deathblow.ninjutsu_spend = Some((at, effect));
+        true
+    }
+
+    fn combat_event<'a>(&mut self, name: &'a str, at: i64, to_ms: impl Fn(i64) -> f64) -> (&'a str, bool) {
+        let now = to_ms(at);
+        let (name, late_rip) = self.deathblow.route(name, now);
+        if name == "combat.puppeteer" {
+            self.puppeteer_at = Some(now);
+        }
+        if name.starts_with("c0000042") || name.starts_with("c0000043") {
+            self.sword_swing_at = Some(now);
+        }
+        // Outside Puppeteer fights, leave the established combat and prosthetic routes intact.
+        if matches!(name, "z100000103" | "z200000101" | "combat.enemy_deflect")
+            && self.puppeteer_at.is_some_and(|t| (0.0..=PUPPETEER_CONTACT_WINDOW_MS).contains(&(now - t)))
+        {
+            if let Some(player_contact) = self.contact.claim(now) {
+                return (if player_contact { name } else { "combat.unattributed_contact" }, false);
+            }
+            if !self.buttons.observed {
+                return (name, late_rip);
+            }
+            let swing = self.sword_swing_at.is_some_and(|t| (0.0..=400.0).contains(&(now - t)));
+            let pressed = |button, window: std::ops::RangeInclusive<f64>| self.buttons.pressed.get(button)
+                .is_some_and(|t| window.contains(&to_ms(at - t)));
+            if !swing && self.buttons.previous & 0x0a00 == 0
+                && !pressed("r1", 150.0..=850.0) && !pressed("r2", 0.0..=1400.0)
+            {
+                return ("combat.unattributed_contact", false);
+            }
+        }
+        (name, late_rip)
+    }
+
     fn record_fire(&mut self, effect: &Effect, at: i64) {
         self.fired.insert(effect.label.clone(), at);
         if effect.label == GENERIC_ITEM_LABEL && effect.pattern != 0 && effect.strength > 0.0 {
@@ -786,7 +989,7 @@ impl RuleHistory {
     }
 
     /// The reason a matching rule is ineligible, before playback priority is considered.
-    fn blocked(&self, effect: &Effect, now: i64, to_ms: impl Fn(i64) -> f64, input: bool) -> Option<&'static str> {
+    fn blocked(&self, effect: &Effect, now: i64, to_ms: impl Fn(i64) -> f64, input: bool, late_rip: bool) -> Option<&'static str> {
         if !effect.enabled {
             return Some("disabled");
         }
@@ -803,8 +1006,13 @@ impl RuleHistory {
         if self.fired.get(&effect.label).is_some_and(|at| to_ms(now - at) < effect.min_gap_ms) {
             return Some("cooldown");
         }
-        if !effect.after.is_empty() && !self.heard.get(&effect.after).is_some_and(|at| to_ms(now - at) <= effect.after_ms) {
-            return Some("missing-prerequisite");
+        if !effect.after.is_empty() {
+            let recent = self.heard.get(&effect.after).is_some_and(|at| to_ms(now - at) <= effect.after_ms);
+            // Preserve the old rip slider, presets and explicit custom timing windows.
+            let extended = late_rip && effect.label == "忍杀·拔刀" && effect.after == DEATHBLOW_START && effect.after_ms == NORMAL_DEATHBLOW_MS;
+            if !recent && !extended {
+                return Some("missing-prerequisite");
+            }
         }
         if effect.quiet(&self.heard, now, to_ms) {
             return Some("quiet-window");
@@ -964,7 +1172,9 @@ impl Engine {
         if pat != audio::P_DIVINE_GUST {
             self.playing = (priority, qpc() + (audio::duration_ms(pat) / 1000.0 * qpf()) as i64);
         }
-        if (audio::P_DB_STAB..=audio::P_DB_END).contains(&pattern) {
+        if matches!(pattern, audio::P_PUPPETEER | audio::P_BLOODSMOKE | audio::P_BESTOWAL) {
+            self.hold_until = self.playing.1;
+        } else if (audio::P_DB_STAB..=audio::P_DB_END).contains(&pattern) {
             self.hold_until = qpc() + (0.7 * qpf()) as i64;
         }
         if let Some(p) = &self.pad {
@@ -978,7 +1188,8 @@ impl Engine {
         let now = qpc();
         let buttons = self.rules.buttons.for_event(name, at, ms);
         let kunai_equipped = self.link.active_tool(now) == Some(PHANTOM_KUNAI);
-        let routed = self.sound_cues.route_event(name, ms(at), buttons, kunai_equipped);
+        let at_ms = ms(at);
+        let routed = self.sound_cues.route_event(name, at_ms, buttons, kunai_equipped);
         if matches!(routed, quickitems::GENERIC_BLOCKED | quickitems::RELEASE_IGNORED | DUPLICATE_LANDING) {
             return None;
         }
@@ -996,12 +1207,12 @@ impl Engine {
             }
             return None;
         }
-        let name = routed;
+        let (name, late_rip) = self.rules.combat_event(routed, at, ms);
         let (cur_prio, cur_end) = self.playing;
         let hit = self.cfg.effects.iter().position(|e| {
             (e.pattern == 0 || e.priority >= cur_prio || now >= cur_end)
                 && self.rules.matches_event(e, name, at, ms)
-                && self.rules.blocked(e, at, ms, true).is_none()
+                && self.rules.blocked(e, at, ms, true, late_rip).is_none()
         });
         if self.cfg.effects.iter().any(|e| e.after == name || e.quiet_after == name) || self.cfg.triggers.iter().any(|t| t.after == name) {
             self.rules.heard.insert(name.to_string(), at);
@@ -1174,12 +1385,16 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 if e.link.at != 0 {
                     e.last_packet = now;
                 }
-                if !e.link.text.starts_with("play ") {
+                if e.link.text.starts_with("play ") {
+                    if e.rules.observe_emblems(e.link.number("emblems="), ms(now)) {
+                        e.on_event("combat.ninjutsu.check", now);
+                    }
+                } else {
                     if was_playing {
                         for sound in pending_item_sounds.drain(..) {
                             sound.log(&mut f, "");
                         }
-                        e.rules.generic_item_feedback = None;
+                        e.rules.leave_world();
                     }
                     e.sound_cues = SoundCues::default();
                     e.raven_travel = None;
@@ -1215,6 +1430,12 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                     )) && (0.0..=250.0).contains(&age) {
                         let label = e.on_event(name, now).unwrap_or_default();
                         writeln!(f, "{now}\tA\t{name}\t{age:.2}\t{label}").ok();
+                    }
+                }
+            } else if kind == Some("C") {
+                if let (Some(sent), Some(contact)) = (p.next().and_then(|t| t.parse::<i64>().ok()), p.next()) {
+                    if (-10.0..=250.0).contains(&ms(now - sent)) && e.rules.contact.observe(contact, ms(sent)) {
+                        writeln!(f, "{sent}\tC\t{contact}").ok();
                     }
                 }
             } else if kind == Some("S") {
@@ -1435,7 +1656,7 @@ fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result
             }
         }
         let mut fields = line.split('\t');
-        let (Some(at), Some(kind), Some(raw)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        let (Some(at), Some(kind), Some(mut raw)) = (fields.next(), fields.next(), fields.next()) else { continue };
         if kind == "M" {
             let was_playing = std::mem::replace(&mut in_play, raw.starts_with("play "));
             kunai_equipped = in_play && Link::number_in(raw, "tool=") == Some(PHANTOM_KUNAI);
@@ -1444,20 +1665,30 @@ fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result
                 left_play = qpc_header.and_then(|(_, start)| at.parse::<i64>().ok().map(|at| at.saturating_sub(start)));
                 sound_cues = SoundCues::default();
                 if was_playing {
-                    rules.generic_item_feedback = None;
+                    rules.leave_world();
                 }
                 if let Some(previous) = item.take() {
                     previous.report(out)?;
                 }
+                continue;
             }
+            let Some(ticks) = qpc_header.and_then(|(_, start)| at.parse::<i64>().ok().map(|at| at.saturating_sub(start))) else { continue };
+            if !rules.observe_emblems(Link::number_in(raw, "emblems="), to_ms(ticks)) {
+                continue;
+            }
+            raw = "combat.ninjutsu.check";
         }
         let at = match (qpc_header, kind) {
             (None, "START") => at.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v * 1000.0).round() as i64),
-            (Some((_, start)), "S" | "A" | "BTN") => at.parse::<i64>().ok().map(|at| at.saturating_sub(start)),
+            (Some((_, start)), "S" | "A" | "BTN" | "C" | "M") => at.parse::<i64>().ok().map(|at| at.saturating_sub(start)),
             _ => None,
         };
         let Some(at) = at else { continue };
         let t = to_ms(at);
+        if kind == "C" {
+            rules.contact.observe(raw, t);
+            continue;
+        }
         if item.as_ref().is_some_and(|use_| t - use_.time() > quickitems::REPORT_MS) {
             item.take().unwrap().report(out)?;
         }
@@ -1496,7 +1727,8 @@ fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result
         } else {
             sound_cues.route_event(raw, t, rules.buttons.for_event(raw, at, to_ms), kunai_equipped)
         };
-        let blocked = |effect: &Effect| rules.blocked(effect, at, to_ms, rules.buttons.observed);
+        let (name, late_rip) = rules.combat_event(name, at, to_ms);
+        let blocked = |effect: &Effect| rules.blocked(effect, at, to_ms, rules.buttons.observed, late_rip);
         let selected = cfg.effects.iter().find(|e| {
             !matches!(name, quickitems::GENERIC_BLOCKED | quickitems::RELEASE_IGNORED | DUPLICATE_LANDING)
                 && rules.matches_event(e, name, at, to_ms) && blocked(e).is_none()
@@ -1562,6 +1794,191 @@ mod tests {
         let mut output = Vec::new();
         super::replay_log(log, &super::Config::parse(crate::config::DEFAULT), &mut output).unwrap();
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn puppeteer_filters_bystander_contacts_without_muting_player_combat() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1100\tS\tcombat.puppeteer\n",
+            "2200\tS\tz100000103\n",
+            "2500\tS\tz200000101\n",
+            "3000\tS\tz199999980\n",
+            "3035\tS\ts000030202\n",
+            "4000\tS\tz999999980\n",
+            "4035\tS\ts000030202\n",
+            "4500\tS\tc000004200\n",
+            "4600\tS\tz100000103\n",
+            "5000\tBTN\t000208\n",
+            "5110\tBTN\t000008\n",
+            "5500\tS\tz199999980\n",
+            "5535\tS\ts000030202\n",
+            "62183\tS\tz100000103\n", // first bystander contact in the latest playtest
+            "70159\tS\tc000004200\n",
+            "70259\tS\tz200000101\n",
+            "77100\tS\tz200000101\n",
+        );
+        let output = replay_text(log);
+        for (label, count) in [("砍中", 1), ("被防住", 2), ("被敌人弹开", 1), ("弹刀", 1)] {
+            assert_eq!(output.lines().filter(|line| line.ends_with(&format!("\t{label}"))).count(), count, "{output}");
+        }
+        let no_pad = replay_text(&log.replace("\tBTN\t", "\tNOBTN\t"));
+        assert_eq!(no_pad.matches("\t砍中\n").count(), 3);
+    }
+
+    #[test]
+    fn fresh_player_contact_overrides_input_and_can_only_match_once() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tS\tcombat.puppeteer\n",
+            "1100\tBTN\t000208\n",
+            "1200\tBTN\t000008\n",
+            "1300\tC\treset\n",
+            "1400\tS\tz200000101\n", // recent R1, but no contact
+            "1450\tC\tedge\n",
+            "1470\tS\tz100000103\n",
+            "1510\tS\tz200000101\n", // same contact cannot explain both sounds
+            "1900\tBTN\t000208\n",
+            "1950\tBTN\t000008\n",
+            "2200\tS\tz200000101\n", // stale sampler, original input fallback
+        );
+        let output = replay_text(log);
+        assert_eq!(output.lines().filter(|l| l.ends_with("砍中") || l.ends_with("被防住")).collect::<Vec<_>>(),
+            ["0.5\t砍中", "1.2\t被防住"]);
+    }
+
+    #[test]
+    fn ninjutsu_previews_match_the_cost_on_either_side_of_the_follow_up() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tM\tplay L2=No R2=Yes emblems=20\n",
+            "1000\tS\tc999999991\n",
+            "2100\tM\tplay L2=No R2=Yes emblems=14\n",
+            "2150\tS\tc999999990\n",
+            "2185\tS\ts000300102\n",
+            "2885\tS\tc000004181\n",
+            "5000\tS\tc999999991\n",
+            "6100\tS\tc999999990\n",
+            "6135\tS\ts000300102\n",
+            "6200\tM\tplay L2=No R2=Yes emblems=7\n",
+            "6835\tS\tc000004181\n",
+            "9500\tM\tplay L2=No R2=Yes emblems=0\n",
+        );
+        let output = replay_text(log);
+        let casts: Vec<_> = output.lines().filter(|line| line.ends_with("·施术")).collect();
+        assert_eq!(casts, ["1.1\t血烟术·施术", "5.2\t血刀术·施术"]);
+    }
+
+    #[test]
+    fn rear_deathblow_withdrawal_and_puppeteer_follow_different_cues() {
+        let opening = "0\tSTART\tc999999991\n872\tSTART\ts000229500\n";
+        let ordinary = replay_text(&format!("{opening}1497\tSTART\tc000004172\n2334\tSTART\ts000220500\n"));
+        assert!(ordinary.contains("1.5\t忍杀·拔刀"));
+        assert_eq!(ordinary.matches("忍杀·拔刀").count(), 1);
+        let cast = "1050\tSTART\tc999999990\n1085\tSTART\ts000300102\n";
+        let ending = "1785\tSTART\tc000004181\n1800\tSTART\tc000004181\n2373\tSTART\tc000004180\n2513\tSTART\tc000004180\n3210\tSTART\tc000004172\n";
+        let special = replay_text(&format!("{opening}{cast}{ending}"));
+        assert!(special.contains("1.8\t傀儡术·施术"));
+        assert_eq!(special.matches("傀儡术·施术").count(), 1);
+        assert!(!special.contains("忍杀·拔刀"));
+        let faster_stab = opening.replace("872", "837");
+        assert_eq!(replay_text(&format!("{faster_stab}{cast}{ending}")).matches("傀儡术·施术").count(), 1);
+        assert!(!replay_text(&format!("{cast}{ending}")).contains("傀儡术·施术"));
+        assert!(!replay_text(&format!("{opening}{ending}")).contains("傀儡术·施术"));
+    }
+
+    #[test]
+    fn shared_deflect_sound_follows_the_last_contact_and_preserves_the_player_fallback() {
+        let log = concat!(
+            "100\tSTART\tz199999980\n135\tSTART\ts000030202\n138\tSTART\ts000030202\n",
+            "300\tSTART\tz199999980\n310\tSTART\tz999999980\n345\tSTART\ts000030202\n",
+            "500\tSTART\tz200000101\n",
+            "700\tSTART\tz199999980\n850\tSTART\ts000030202\n",
+        );
+        let output = replay_text(log);
+        let hits: Vec<_> = output.lines().filter_map(|l| l.split_once('\t'))
+            .filter(|(_, label)| ["被敌人弹开", "弹刀", "被防住"].contains(label)).map(|(_, label)| label).collect();
+        assert_eq!(hits, ["被敌人弹开", "弹刀", "被防住", "弹刀"]);
+        let mut cfg = super::Config::parse(crate::config::DEFAULT);
+        let enemy = cfg.effects.iter_mut().find(|e| e.label == "被敌人弹开").unwrap();
+        assert!(!enemy.speaker);
+        enemy.enabled = false;
+        let mut out = Vec::new();
+        super::replay_log(log, &cfg, &mut out).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(output.matches("\t弹刀\n").count(), 2);
+        assert!(!output.contains("被敌人弹开"));
+    }
+
+    #[test]
+    fn plunging_contact_and_withdrawal_each_play_once_on_their_own_sound() {
+        let log = concat!(
+            "0\tSTART\tc999999991\n490\tSTART\tc000006001\n1116\tSTART\tc000004310\n",
+            "1393\tSTART\ts000220500\n1393.4\tSTART\ts000220500\n",
+            "2752\tSTART\tc000004172\n2752.2\tSTART\ts000220500\n2752.6\tSTART\ts000220500\n",
+        );
+        let labels = |s: &str| replay_text(s).lines().filter(|l| l.contains("忍杀·") && !l.contains("起手"))
+            .map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(labels(log), ["1.4\t忍杀·落下刺入", "2.8\t忍杀·拔刀"]);
+        let alternate = log.replace("1393\tSTART\ts000220500", "1359\tSTART\ts000229500");
+        assert_eq!(labels(&alternate), ["1.4\t忍杀·落下刺入", "2.8\t忍杀·拔刀"]);
+        assert_eq!(labels(&log.replace("c000006001", "unrelated")), ["1.4\t忍杀·拔刀"]);
+        assert_eq!(labels(&log.replace("c000004310", "unrelated")), ["1.4\t忍杀·拔刀"]);
+        assert_eq!(labels(&log.replace("c000004172", "unrelated")), ["1.4\t忍杀·落下刺入"]);
+        assert!(labels(&log.replace("c999999991", "unrelated")).is_empty());
+    }
+
+    #[test]
+    fn late_deathblow_rips_follow_each_blade_motion_and_share_the_existing_setting() {
+        let log = concat!(
+            "0\tSTART\tc999999991\n",
+            "680\tSTART\ts000229500\n",
+            "775\tSTART\ts000310262\n",
+            "1993\tSTART\tc000004172\n",
+            "2060\tSTART\ts000220500\n",
+            "3500\tSTART\tc000004174\n",
+            "3634\tSTART\ts000220500\n",
+            "3700\tSTART\ts000220500\n",
+            "3820\tSTART\ts000220500\n",
+            "4000\tSTART\ts000300051\n",
+        );
+        let output = replay_text(log);
+        let rips: Vec<_> = output.lines().filter(|line| line.ends_with("忍杀·拔刀")).collect();
+        assert_eq!(rips, ["2.1\t忍杀·拔刀", "3.6\t忍杀·拔刀"]);
+        assert!(!output.contains("忍杀·终结"));
+        for (enabled, window, expected) in [(false, 2600.0, 0), (true, 2100.0, 1)] {
+            let mut cfg = super::Config::parse(crate::config::DEFAULT);
+            let rip = cfg.effects.iter_mut().find(|e| e.label == "忍杀·拔刀").unwrap();
+            rip.enabled = enabled;
+            rip.after_ms = window;
+            let mut out = Vec::new();
+            super::replay_log(log, &cfg, &mut out).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap().matches("忍杀·拔刀").count(), expected);
+        }
+    }
+
+    #[test]
+    fn a_late_rip_requires_all_three_cues_in_the_same_deathblow() {
+        let log = |middle: &str, end: &str| format!(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tM\tplay L2=No R2=Yes\n",
+            "1100\tS\tc999999991\n",
+            "{}{}",
+        ), middle, end);
+        let special = "3190\tS\ts000310262\n";
+        let blade_rip = "4200\tS\tc000004172\n4270\tS\ts000220500\n";
+        assert!(replay_text(&log(special, blade_rip)).contains("3.3\t忍杀·拔刀"));
+        for (middle, end) in [
+            ("", blade_rip),
+            (special, "4270\tS\ts000220500\n"),
+            (special, "3920\tS\tc000004172\n4270\tS\ts000220500\n"),
+            (special, "5800\tS\tc000004172\n5870\tS\ts000220500\n"),
+            (special, "3300\tM\tidle L2=No R2=No\n4200\tS\tc000004172\n4270\tS\ts000220500\n"),
+            (special, "3500\tS\tc999999991\n6600\tS\tc000004172\n6670\tS\ts000220500\n"),
+        ] {
+            assert!(!replay_text(&log(middle, end)).contains("忍杀·拔刀"));
+        }
     }
 
     #[test]

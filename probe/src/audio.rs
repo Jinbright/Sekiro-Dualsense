@@ -85,6 +85,12 @@ pub const P_KUNAI_BUTTERFLIES: u32 = 99;
 pub const P_SEN_RELEASE: u32 = 100;
 pub const P_KUNAI_BUTTERFLIES_CHARGE: u32 = 101;
 pub const P_SHURIKEN_TAP_HIT: u32 = 102;
+pub const P_ENEMY_DEFLECT: u32 = 103;
+pub const P_PUPPETEER: u32 = 104;
+pub const P_BLOODSMOKE: u32 = 105;
+pub const P_BESTOWAL: u32 = 106;
+const PUPPETEER_SECONDS: f32 = 1.4;
+const BESTOWAL_SECONDS: f32 = 2.6;
 const SPEAR_SWEEP_SECONDS: f32 = 1.28;
 /// Recorded samples (mono f32, 48 kHz). Patterns 300 + k play SAMPLE[k].
 pub static SAMPLE: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
@@ -549,6 +555,14 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
             let bounce = if u > 0.0 { 0.55 * (TAU * 66.0 * u).sin() * (-u / 0.022).exp() } else { 0.0 };
             ((1.4 * (knock + bounce)).tanh(), 0.17)
         }
+        P_ENEMY_DEFLECT => {
+            // Two distinct low-frequency pulses: the collision, then the blade kicking back.
+            let strike = 1.45 * sine(68.0) * decay(0.045) * ((0.075 - t) / 0.018).clamp(0.0, 1.0);
+            let recoil_time = (t - 0.085).max(0.0);
+            let recoil = 1.65 * (TAU * 61.0 * recoil_time).sin()
+                * (-recoil_time / 0.073).exp() * ((0.28 - t) / 0.04).clamp(0.0, 1.0);
+            ((strike + recoil).tanh(), 0.28)
+        }
         P_SLASH2 => ((0.80 * sine(70.0) + 0.30 * rnd()) * decay(0.080), 0.30),
         // deathblow, split to follow the three sounds: blade in, blade out, finish
         P_DB_STAB => ((1.0 * sine(60.0) + 0.5 * sine(150.0)) * decay(0.090), 0.32),
@@ -557,6 +571,41 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
             ((0.9 * (TAU * f * t).sin() + 0.35 * rnd()) * (1.0 - t / 0.42).max(0.0), 0.42)
         }
         P_DB_END => (1.0 * sine(48.0) * decay(0.160), 0.55),
+        P_PUPPETEER | P_BLOODSMOKE if t <= PUPPETEER_SECONDS => {
+            let build = (t / 0.12).min(1.0) * (0.28 + 0.42 * (t / 0.60).min(1.0));
+            let onset = t - 0.61;
+            let surge = if onset >= 0.0 {
+                1.32 * (TAU * 63.0 * onset).sin() * (-onset / 0.16).exp()
+            } else {
+                0.0
+            };
+            let fade = ((PUPPETEER_SECONDS - t) / 0.52).clamp(0.0, 1.0);
+            (((build * sine(58.0) + surge) * fade).tanh(), PUPPETEER_SECONDS)
+        }
+        P_BLOODSMOKE => {
+            let u = t - PUPPETEER_SECONDS;
+            let envelope = (u / 0.07).min(1.0) * (1.0 - u / 0.8).max(0.0).powi(2);
+            let eddies = 0.72 + 0.28 * (TAU * 7.0 * u).sin();
+            (envelope * eddies * (0.48 * sine(54.0) + 0.16 * sine(68.0) + 0.12 * rnd()), PUPPETEER_SECONDS + 0.8)
+        }
+        P_BESTOWAL => {
+            let accent = |onset: f32, frequency: f32, time_constant: f32| {
+                let u = (t - onset).max(0.0);
+                (TAU * frequency * u).sin() * (-u / time_constant).exp()
+            };
+            let rise = (t / 0.66).min(1.0);
+            let sustain = 0.22 + 0.28 * rise;
+            let sweep = (TAU * (54.0 * t + 5.0 * t * t)).sin();
+            let grip = 0.42 * accent(0.0, 63.0, 0.11);
+            let seal = 0.95 * accent(1.10, 64.0, 0.11) + 0.21 * accent(1.10, 138.0, 0.04);
+            let flick = (t - 2.1).max(0.0);
+            let flick_envelope = (flick / 0.055).min(1.0) * (-flick / 0.27).exp();
+            let flick_sweep = (TAU * (82.0 * flick - 24.0 * flick * flick)).sin();
+            let flick_tail = flick_envelope * (1.18 * flick_sweep + 0.20 * rnd());
+            let body = grip + sustain * (sweep + 0.13 * rnd()) + seal;
+            let fade = ((BESTOWAL_SECONDS - t) / 0.13).clamp(0.0, 1.0);
+            (((body * (1.0 - (flick / 0.22).min(0.8)) + flick_tail) * fade).tanh(), BESTOWAL_SECONDS)
+        }
         P_HIT => ((0.95 * sine(55.0) + 0.25 * rnd()) * decay(0.060), 0.22),
         P_BUZZ => (0.8 * sine(120.0) * decay(0.5), 0.45),
         P_LIGHTNING => {
@@ -581,6 +630,15 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
         p if (P_SPK_SAMPLE..P_SPK_SAMPLE + 8).contains(&p) => (0.0, 0.0, v * speaker_gain()),
         P_DEFLECT_L => (v, v * 0.12, 0.0),
         P_DEFLECT_R => (v * 0.12, v, 0.0),
+        P_ENEMY_DEFLECT => (0.74 * v, v, 0.0),
+        P_BESTOWAL => {
+            // Alternate actuator emphasis on each turn, then sweep across on the final flick.
+            let turn = (t - 0.30).max(0.0);
+            let spin = (TAU * (1.15 * turn + 0.40 * turn * turn)).sin();
+            let flick = ((t - 2.1) / 0.32).clamp(0.0, 1.0);
+            let pan = spin * (1.0 - flick) + (2.0 * flick - 1.0) * flick;
+            (v * (0.70 - 0.30 * pan), v * (0.70 + 0.30 * pan), 0.0)
+        }
         _ => (v, v, 0.0),
     })
 }
@@ -588,6 +646,34 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bloodsmoke_keeps_the_opening_and_continues_with_a_fading_tail() {
+        let mut a = 1;
+        let mut b = 1;
+        for ms in (0..1400).step_by(5) {
+            assert_eq!(render(P_PUPPETEER, ms * 48, &mut a), render(P_BLOODSMOKE, ms * 48, &mut b));
+        }
+        assert!(render(P_BLOODSMOKE, 1703 * 48, &mut b).is_some_and(|sample| sample.0.abs() > 0.01));
+        assert!(render(P_BLOODSMOKE, 2201 * 48, &mut b).is_none());
+    }
+
+    #[test]
+    fn bestowal_sustains_feedback_through_the_closing_motion() {
+        let mut noise = 1;
+        for start in [280, 1500, 1830, 2310] {
+            let peak = (start..start + 20)
+                .filter_map(|ms| render(P_BESTOWAL, ms * 48, &mut noise))
+                .map(|sample| sample.0.abs().max(sample.1.abs()))
+                .fold(0.0, f32::max);
+            assert!(peak > 0.2, "weak segment at {start} ms: {peak}");
+        }
+        for (ms, right_is_stronger) in [(480, true), (880, false)] {
+            let (left, right, _) = render(P_BESTOWAL, ms * 48, &mut noise).unwrap();
+            assert_eq!(right.abs() > left.abs(), right_is_stronger);
+        }
+        assert!(render(P_BESTOWAL, 2601 * 48, &mut noise).is_none());
+    }
 
     #[test]
     fn butterfly_wingbeats_have_gaps_and_charged_chase_lasts_half_a_second_longer() {

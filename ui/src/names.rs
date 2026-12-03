@@ -63,7 +63,8 @@ pub fn group(label: &str, pattern: u32) -> Option<Page> {
         return Some(Page::Items);
     }
     Some(match label {
-        "弹刀" | "格挡" | "砍中" | "被防住" | "看破" | "忍杀·刺入" | "忍杀·拔刀" | "忍杀·终结" | "闪避" => Page::Combat,
+        "弹刀" | "格挡" | "砍中" | "被防住" | "被敌人弹开" | "看破" | "忍杀·刺入" | "忍杀·落下刺入" | "忍杀·拔刀" | "忍杀·终结"
+        | "傀儡术·施术" | "血烟术·施术" | "血刀术·施术" | "闪避" => Page::Combat,
         "跳跃" | "落地" | "脚步" => Page::Moves,
         "命中（受击或砍中）" | "忍杀·起手" if pattern == 0 => return None,
         // Added by hand, or by a newer version.
@@ -77,7 +78,8 @@ pub fn order(label: &str) -> usize {
         return index;
     }
     const O: &[&str] = &[
-        "弹刀", "格挡", "砍中", "被防住", "看破", "忍杀·刺入", "忍杀·拔刀", "忍杀·终结", "闪避",
+        "弹刀", "格挡", "砍中", "被防住", "被敌人弹开", "看破", "忍杀·刺入", "忍杀·落下刺入", "忍杀·拔刀", "忍杀·终结",
+        "血烟术·施术", "傀儡术·施术", "血刀术·施术", "闪避",
         "喝葫芦", "灭火粉", "药丸", "月影糖", "陶片", "油与灰烬团", "使用道具", "跳跃", "落地", "脚步",
     ];
     O.iter().position(|x| *x == label).unwrap_or(O.len())
@@ -142,8 +144,12 @@ pub fn pattern(id: &str) -> &str {
         "slash" => "咬入拖曳",
         "slash_heavy" => "一下重击",
         "clash" => "硬碰回弹",
+        "enemy_deflect" => "刀身右侧反震",
         "deathblow_stab" => "刺入",
         "deathblow_rip" => "拔刀",
+        "puppeteer" => "傀儡术蓄力与重震",
+        "bloodsmoke" => "血烟喷出与消散",
+        "bestowal" => "血刀附刃",
         "deathblow_end" => "终结",
         "dodge" => "轻掠",
         "hit" => "受击",
@@ -243,7 +249,9 @@ mod tests {
                 None => assert_eq!(e.pattern, 0, "{} would be hidden", e.label),
             }
         }
-        assert_eq!(n, 67);
+        assert_eq!(n, 72);
+        assert_eq!(group("被敌人弹开", 1), Some(Page::Combat));
+        assert_eq!(group("忍杀·落下刺入", 1), Some(Page::Combat));
         assert!(c.effects.iter().filter(|e| group(&e.label, e.pattern).is_some()).all(|e| order(&e.label) < n));
         assert_eq!(group("我自己加的", 5), Some(Page::Other));
         assert_eq!(group("忍杀·起手", 5), Some(Page::Other), "given a waveform it becomes a real effect");
