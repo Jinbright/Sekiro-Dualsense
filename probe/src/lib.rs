@@ -9,6 +9,7 @@ pub mod config;
 pub mod hid;
 pub mod latdiag;
 pub mod preset;
+mod quickitems;
 pub mod record;
 pub mod serve;
 pub mod trigctl;

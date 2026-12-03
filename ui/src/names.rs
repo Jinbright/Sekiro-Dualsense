@@ -42,6 +42,14 @@ pub const TOOL_FAMILIES: &[(&str, &[&str])] = &[
     ("强化通用", &["强化忍义手·通用发动"]),
 ];
 
+pub const ITEM_FAMILIES: &[(&str, &[&str])] = &[
+    ("饮用", &["喝葫芦"]),
+    ("药粉与药丸", &["灭火粉", "药丸"]),
+    ("糖", &["月影糖"]),
+    ("投掷", &["陶片", "油与灰烬团"]),
+    ("通用", &["使用道具"]),
+];
+
 pub fn tool_family(label: &str) -> Option<usize> {
     TOOL_FAMILIES.iter().position(|(_, labels)| labels.contains(&label))
 }
@@ -51,9 +59,11 @@ pub fn group(label: &str, pattern: u32) -> Option<Page> {
     if tool_family(label).is_some() {
         return Some(Page::Tools);
     }
+    if ITEM_FAMILIES.iter().any(|(_, labels)| labels.contains(&label)) {
+        return Some(Page::Items);
+    }
     Some(match label {
         "弹刀" | "格挡" | "砍中" | "被防住" | "看破" | "忍杀·刺入" | "忍杀·拔刀" | "忍杀·终结" | "闪避" => Page::Combat,
-        "喝葫芦" | "灭火粉" | "陶片" | "药丸" | "月影糖" | "使用道具" => Page::Items,
         "跳跃" | "落地" | "脚步" => Page::Moves,
         "命中（受击或砍中）" | "忍杀·起手" if pattern == 0 => return None,
         // Added by hand, or by a newer version.
@@ -68,7 +78,7 @@ pub fn order(label: &str) -> usize {
     }
     const O: &[&str] = &[
         "弹刀", "格挡", "砍中", "被防住", "看破", "忍杀·刺入", "忍杀·拔刀", "忍杀·终结", "闪避",
-        "喝葫芦", "灭火粉", "陶片", "药丸", "月影糖", "使用道具", "跳跃", "落地", "脚步",
+        "喝葫芦", "灭火粉", "药丸", "月影糖", "陶片", "油与灰烬团", "使用道具", "跳跃", "落地", "脚步",
     ];
     O.iter().position(|x| *x == label).unwrap_or(O.len())
 }
@@ -76,6 +86,8 @@ pub fn order(label: &str) -> usize {
 pub fn effect_label(label: &str) -> &str {
     match label {
         "琉璃之净火·喷射" => "吹火筒·强化喷射",
+        "灭火粉" => "撒粉",
+        "月影糖" => "月隐糖",
         _ => label,
     }
 }
@@ -231,7 +243,7 @@ mod tests {
                 None => assert_eq!(e.pattern, 0, "{} would be hidden", e.label),
             }
         }
-        assert_eq!(n, 66);
+        assert_eq!(n, 67);
         assert!(c.effects.iter().filter(|e| group(&e.label, e.pattern).is_some()).all(|e| order(&e.label) < n));
         assert_eq!(group("我自己加的", 5), Some(Page::Other));
         assert_eq!(group("忍杀·起手", 5), Some(Page::Other), "given a waveform it becomes a real effect");
@@ -251,6 +263,20 @@ mod tests {
         }
         assert_eq!(tool_family("琉璃之净火·喷射"), tool_family("吹火筒·喷射"));
         assert_eq!(tool_family("火舌·横扫"), tool_family("机关长枪·突刺"));
+    }
+
+    #[test]
+    fn items_keep_their_config_names_and_have_distinct_groups() {
+        let cfg = Config::parse(DEFAULT);
+        let mut seen = std::collections::HashSet::new();
+        for (_, labels) in ITEM_FAMILIES {
+            for label in *labels {
+                assert!(seen.insert(label));
+                assert!(cfg.effects.iter().any(|effect| effect.label == *label));
+            }
+        }
+        assert_eq!(effect_label("月影糖"), "月隐糖");
+        assert!(!cfg.effects.iter().any(|effect| effect.label == "月隐糖"));
     }
 
     #[test]

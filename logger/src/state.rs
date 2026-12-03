@@ -51,11 +51,6 @@ const MOUNTAIN_ECHO: i32 = 79100;
 const MALCONTENT: i32 = 79200;
 const WHISTLE_CLIP: i32 = 79400100;
 const WHISTLE_TARGETED_CLIP: i32 = 79400650;
-const HEALING_GOURD: i32 = GOODS | 3000;
-const DOUSING_POWDER: i32 = GOODS | 3210;
-const PELLET: i32 = GOODS | 3020;
-const GACHIINS_SUGAR: i32 = GOODS | 3440;
-const CERAMIC_SHARD: i32 = GOODS | 3500;
 const LOADED_SPEAR: i32 = 78000;
 const THRUST_SPEAR: i32 = 78100;
 const CLEAVE_SPEAR: i32 = 78200;
@@ -609,18 +604,41 @@ fn activation_event(tool: i32) -> Option<&'static str> {
     }
 }
 
-fn quick_item_start<M: Mem>(g: &Game<M>, p: &Player) -> Option<&'static str> {
-    // The item field persists after use. Require the corresponding animation to start again.
-    let (clip, action) = match g.i32(p.chr + 0x11c4)? {
-        HEALING_GOURD => (250000, "item.gourd.start"),
-        DOUSING_POWDER => (251600, "item.dousing_powder.start"),
-        PELLET => (250300, "item.pellet.start"),
-        GACHIINS_SUGAR => (251200, "item.gachiin.start"),
-        CERAMIC_SHARD => (252200, "item.ceramic_shard.start"),
+fn quick_item_start<M: Mem>(g: &Game<M>, p: &Player, id: i32) -> Option<&'static str> {
+    // The item field persists after use. Require a fresh instance of the matching clip.
+    let (clip, action) = match id ^ GOODS {
+        3000 | 3300 | 3310 | 3320 => (250000, "item.gourd.start"),
+        3001 | 3301 | 3311 | 3321 => (250005, "item.gourd.empty"),
+        3020 => (250300, "item.pellet.start"),
+        3200 | 3210 | 3220 => (251600, "item.dousing_powder.start"),
+        3400 => (250800, "item.ako.start"),
+        3410 => (250900, "item.yashariku.start"),
+        3420 => (251000, "item.ungo.start"),
+        3430 => (251100, "item.gokan.start"),
+        3440 => (251200, "item.gachiin.start"),
+        3500 => (252200, "item.ceramic_shard.start"),
+        3510 | 3520 => (251400, "item.throw.start"),
         _ => return None,
     };
     let ring = g.animation_ring(g.ptr(p.modules + 0x10)?)?;
     ring.recently_started(clip)?.then_some(action)
+}
+
+#[derive(Default)]
+struct QuickItemStarts {
+    owner: Option<(u64, i32)>,
+    last_start: Option<&'static str>,
+}
+
+impl QuickItemStarts {
+    fn sample<M: Mem>(&mut self, g: &Game<M>, player: Option<&Player>) -> Option<&'static str> {
+        let owner = player.and_then(|p| Some((p.chr, g.i32(p.chr + 0x11c4)?)));
+        let changed = self.owner.is_some() && self.owner != owner;
+        self.owner = owner;
+        let start = player.and_then(|p| quick_item_start(g, p, owner?.1));
+        let previous = std::mem::replace(&mut self.last_start, start);
+        start.filter(|_| start != previous || changed).or(changed.then_some("item.cancel"))
+    }
 }
 
 pub fn start(dest: &'static str) {
@@ -652,7 +670,7 @@ fn run(send: &impl Fn(&str)) {
     let mut sabimaru_action = SabimaruAction::default();
     let mut last_sabimaru = None;
     let mut last_cast = None;
-    let mut last_item_start = None;
+    let mut items = QuickItemStarts::default();
     let (mut last, mut sent_at) = (String::new(), f64::MIN);
     loop {
         let clock = crate::qpc();
@@ -759,11 +777,9 @@ fn run(send: &impl Fn(&str)) {
             send(&format!("A\t{clock}\t{action}"));
         }
         last_cast = cast;
-        let item_start = player.as_ref().and_then(|p| quick_item_start(&w.g, p));
-        if let Some(action) = item_start.filter(|_| item_start != last_item_start) {
+        if let Some(action) = items.sample(&w.g, player.as_ref()) {
             send(&format!("A\t{clock}\t{action}"));
         }
-        last_item_start = item_start;
         let activation = spent_tool.and_then(|id| {
             activation_event(id)
                 .or_else(|| tool_use.whistle_echo_event(id, t))
@@ -912,6 +928,38 @@ mod tests {
         assert_eq!(axe_swing(&g, &p), Some(false), "old wind-up");
         f.i(module + 0xe8, 10);
         assert_eq!(axe_swing(&g, &p), None);
+    }
+
+    #[test]
+    fn quick_item_starts_follow_a_fresh_clip_for_the_used_goods_id() {
+        let f = world();
+        let module = 0x37_0000;
+        let g = Game { m: &f, base: BASE };
+        let p = g.player().unwrap();
+        f.p(p.modules + 0x10, module);
+        f.zero(module, 0x100);
+        let entry = module + 0x20 + 9 * 0x14;
+        let mut items = QuickItemStarts::default();
+        f.i(p.chr + 0x11c4, GOODS | 3420);
+        f.i(entry, 250800); // Ako's clip cannot arm Ungo's sugar.
+        f.put(entry + 8, &0.017f32.to_le_bytes());
+        assert_eq!(items.sample(&g, Some(&p)), None);
+        f.i(entry, 251000);
+        assert_eq!(items.sample(&g, Some(&p)), Some("item.ungo.start"));
+        assert_eq!(items.sample(&g, Some(&p)), None);
+        f.put(entry + 8, &1.0f32.to_le_bytes());
+        assert_eq!(items.sample(&g, Some(&p)), None);
+        f.put(entry + 8, &0.017f32.to_le_bytes());
+        assert_eq!(items.sample(&g, Some(&p)), Some("item.ungo.start"));
+
+        f.i(p.chr + 0x11c0, GOODS | 3321); // The other item field cannot change the attempt.
+        assert_eq!(items.sample(&g, Some(&p)), None);
+        f.i(p.chr + 0x11c4, GOODS | 3321);
+        assert_eq!(items.sample(&g, Some(&p)), Some("item.cancel"));
+        f.i(entry, 250005);
+        assert_eq!(items.sample(&g, Some(&p)), Some("item.gourd.empty"));
+        assert_eq!(items.sample(&g, None), Some("item.cancel"));
+        assert_eq!(items.sample(&g, None), None);
     }
 
     #[test]

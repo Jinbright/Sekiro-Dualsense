@@ -40,7 +40,7 @@ probe feel              离线试几种触感（不用开游戏）
 probe energy            加速度计比较各触感强度
 probe sweep             扫频，看马达响应
 probe latency / latdiag 触觉延迟与拆分
-probe replay <日志>     离线检查音效和义手事件，支持游戏日志与伴随程序 session.tsv（不出触感）
+probe replay <日志>     离线检查音效、义手和快捷道具判定，支持游戏日志与伴随程序 session.tsv（不出触感）
 probe pulse <事件> <次> 给正在运行的伴随程序发测试事件
 probe triggers test|off 试 / 关自适应扳机
 probe record / rank     录制并挑选游戏弹刀声（仅供自己使用）
@@ -59,7 +59,14 @@ cargo build --locked --release -p logger --features memlog
 
 临时使用诊断 DLL 后，游戏目录每次启动会生成一份 `sekiro_mem_<时间>.tsv`。用日志头的 QPC 起点与 `session.tsv` 对齐。诊断 DLL、实机日志、录音和个人配置应留在本地。
 
-`probe replay` 检查已记录的事件会匹配哪些配置。按键门槛、实时播放优先级与物理手感要通过实机确认。DLL 转发和 FMOD 挂钩可另用离线自检：
+`probe replay` 以程序旁的 `companion.cfg` 重新匹配日志。对 `session.tsv`，它按记录顺序读取 `BTN`，
+用十字键上的按下沿判定 `needs_button = up`。默认通用规则的按键窗口为 600 ms。
+`item` 行把相邻的按键、道具起手和对应音效放在一起，分别列出通用规则（`generic`）和专用规则（`specific`）的结果与时间。
+`selected` 表示按当前配置入选，`recorded` 是原日志记录的入选标签。`suppressed` 表示已识别起手，通用规则让位给专用规则。
+`no-release-cue` 表示该次起手没有匹配到预期的释放音效，
+`insufficient-input` 表示缺少可用的 `BTN` 记录。回放也使用记录的按键沿区分普通动作和冲刺跳跃。实时播放优先级与物理手感仍需实机确认。
+
+DLL 转发和 FMOD 挂钩可另用离线自检：
 
 ```powershell
 cargo run --locked --release -p selftest -- "C:\Games\Sekiro" (Resolve-Path .\dist\game\xinput1_3.dll)

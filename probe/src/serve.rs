@@ -5,7 +5,8 @@
 //! It lives outside the game because Steam hides the controller inside it.
 //! What each event does is data (companion.cfg), see config.rs.
 
-use crate::config::{Config, SampleMode, Trigger, PATTERNS};
+use crate::config::{Config, Effect, SampleMode, Trigger, PATTERNS};
+use crate::quickitems::{self, QuickItemCues};
 use crate::trigctl::{Ready, Side, TriggerCtl};
 use crate::{audio, hid, ms, qpc, qpf, trigger};
 use std::sync::atomic::Ordering::SeqCst;
@@ -120,11 +121,7 @@ struct Engine {
     last_spk_route: i64,
     next_sample: usize,
     rng: u64,
-    /// When each effect last fired, and when each event used by `after =` was last heard.
-    fired: HashMap<String, i64>,
-    heard: HashMap<String, i64>,
-    /// When each button was last pressed (used by `needs_button`).
-    pressed: HashMap<&'static str, i64>,
+    rules: RuleHistory,
     /// The haptic now playing: its priority and when it ends (a lower priority must not cut it).
     playing: (i32, i64),
     foot_left: bool,
@@ -174,13 +171,6 @@ impl RavenTravel {
         }
         None
     }
-}
-
-/// Attribute sounds using recent player actions reported by the game DLL.
-#[derive(Clone, Copy)]
-enum ItemUse {
-    Powder,
-    CeramicShard,
 }
 
 #[derive(Clone, Copy)]
@@ -251,17 +241,27 @@ struct ShurikenFollowUp {
     effect: &'static str,
 }
 
+struct KunaiShot {
+    at: f64,
+    charged: bool,
+    launch_cues: u8,
+}
+
+const PHANTOM_KUNAI: i32 = 70300;
+const BUTTERFLY_CHASE_MS: std::ops::RangeInclusive<f64> = 360.0..=930.0;
+const KUNAI_CHARGE_CUES: u8 = 5;
+
 #[derive(Default)]
 struct ShurikenCues {
     cast: Option<ShurikenCast>,
     tap_at: Option<f64>,
     tap_hits: VecDeque<ShurikenFollowUp>,
     spins: VecDeque<ShurikenFollowUp>,
-    butterflies: VecDeque<ShurikenFollowUp>,
+    kunai: VecDeque<KunaiShot>,
 }
 
 impl ShurikenCues {
-    fn route(&mut self, name: &str, now: f64) -> Option<&'static str> {
+    fn route(&mut self, name: &str, now: f64, kunai_equipped: bool) -> Option<&'static str> {
         let windup = match name {
             "prosthetic.shuriken.spin.windup" => Some(Shuriken::Spinning),
             "prosthetic.shuriken.kunai.windup" => Some(Shuriken::Kunai),
@@ -271,7 +271,7 @@ impl ShurikenCues {
         if let Some(tool) = windup {
             self.cast = Some(ShurikenCast { tool, at: now, tap: false });
             self.spins.retain(|release| now - release.at <= 460.0);
-            self.butterflies.retain(|release| now - release.at <= 930.0);
+            self.kunai.retain(|shot| now - shot.at <= *BUTTERFLY_CHASE_MS.end());
         }
         match name {
             "prosthetic.shuriken.tap" => {
@@ -286,14 +286,7 @@ impl ShurikenCues {
                 return Some("prosthetic.shuriken.charge");
             }
             "s100304010" => {
-                let tap = self.release(Shuriken::Kunai, now, 275.0..=870.0, true)?;
-                let effect = if tap {
-                    "prosthetic.shuriken.kunai.butterflies"
-                } else {
-                    "prosthetic.shuriken.kunai.butterflies.charge"
-                };
-                self.butterflies.push_back(ShurikenFollowUp { at: now, effect });
-                return (!tap).then_some("prosthetic.shuriken.kunai.release");
+                return self.kunai_launch(now, kunai_equipped);
             }
             "c000004105" => {
                 self.release(Shuriken::Sen, now, 500.0..=870.0, false)?;
@@ -303,8 +296,7 @@ impl ShurikenCues {
                 return Self::follow_up(&mut self.spins, now, 80.0..=460.0);
             }
             "s000304005" => {
-                // These also sound in a tight group at launch. Only the late group is the chase.
-                return Self::follow_up(&mut self.butterflies, now, 360.0..=930.0);
+                return self.kunai_butterfly(now);
             }
             "z100000103" | "z200000101" => {
                 return Self::follow_up(&mut self.tap_hits, now, 0.0..=750.0);
@@ -312,6 +304,41 @@ impl ShurikenCues {
             _ => {}
         }
         None
+    }
+
+    fn kunai_launch(&mut self, now: f64, equipped: bool) -> Option<&'static str> {
+        self.kunai.retain(|shot| now - shot.at <= *BUTTERFLY_CHASE_MS.end());
+        if self.kunai.back().is_some_and(|shot| (0.0..=200.0).contains(&(now - shot.at))) {
+            return None;
+        }
+        let tap = self.release(Shuriken::Kunai, now, 275.0..=870.0, true);
+        if tap.is_none() && !equipped {
+            return None;
+        }
+        let charged = tap == Some(false);
+        self.kunai.push_back(KunaiShot { at: now, charged, launch_cues: 0 });
+        charged.then_some("prosthetic.shuriken.kunai.release")
+    }
+
+    fn kunai_butterfly(&mut self, now: f64) -> Option<&'static str> {
+        self.kunai.retain(|shot| now - shot.at <= *BUTTERFLY_CHASE_MS.end());
+        if let Some(shot) = self.kunai.back_mut().filter(|shot| (0.0..=200.0).contains(&(now - shot.at))) {
+            // Recorded taps emit three launch cues; charges emit seven. The burst also covers
+            // charges started while moving that never reported the usual windup clip.
+            shot.launch_cues = shot.launch_cues.saturating_add(1);
+            if !shot.charged && shot.launch_cues >= KUNAI_CHARGE_CUES {
+                shot.charged = true;
+                return Some("prosthetic.shuriken.kunai.release");
+            }
+            return None;
+        }
+        let index = self.kunai.iter().position(|shot| BUTTERFLY_CHASE_MS.contains(&(now - shot.at)))?;
+        let shot = self.kunai.remove(index)?;
+        Some(if shot.charged {
+            "prosthetic.shuriken.kunai.butterflies.charge"
+        } else {
+            "prosthetic.shuriken.kunai.butterflies"
+        })
     }
 
     fn confirm_tap_launch(&mut self, now: f64) {
@@ -338,27 +365,94 @@ impl ShurikenCues {
     }
 }
 
+const ALT_LANDING: &str = "movement.land.alternate";
+const DUPLICATE_LANDING: &str = "movement.land.duplicate";
+
+#[derive(Default)]
+struct EventButtons {
+    up: Option<f64>,
+    jump: Option<(i64, bool)>, // Cross edge, sprinting when it was pressed
+    dodge: bool,
+}
+
+#[derive(Default)]
+struct JumpCues {
+    last_press: Option<i64>,
+    airborne: Option<(f64, bool)>,
+    alternate_landing: Option<f64>,
+}
+
+impl JumpCues {
+    fn route(&mut self, name: &str, at: f64, buttons: &EventButtons) -> Option<&'static str> {
+        if name.starts_with("c0000130") {
+            self.airborne = None;
+            return self.alternate_landing.filter(|land| (0.0..=250.0).contains(&(at - land)))
+                .map(|_| DUPLICATE_LANDING);
+        }
+        if let Some((press, sprinting)) = buttons.jump.filter(|(press, _)| self.last_press != Some(*press)) {
+            self.last_press = Some(press);
+            self.airborne = Some((at, sprinting));
+            self.alternate_landing = None;
+            return None;
+        }
+        let (started, sprinting) = self.airborne?;
+        let elapsed = at - started;
+        if elapsed > 1200.0 {
+            self.airborne = None;
+            return None;
+        }
+        // The standing contact cue can also accompany an item animation. Require a takeoff.
+        let standing_land = name.starts_with("c0000030") && (600.0..=1100.0).contains(&elapsed);
+        let sprint_land = sprinting && name == "c000006502" && !buttons.dodge && (650.0..=1200.0).contains(&elapsed);
+        if standing_land || sprint_land {
+            self.airborne = None;
+            self.alternate_landing = Some(at);
+            return Some(ALT_LANDING);
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct SoundCues {
     axe: Option<PendingAxe>,
     whistle_tap: Option<(Whistle, f64)>,
     whistle_echoes: VecDeque<(Whistle, f64)>,
-    pending: Option<(ItemUse, f64)>,
+    items: QuickItemCues,
     firecrackers: VecDeque<PendingFirecracker>,
     umbrella_at: Option<f64>,
     spear: Option<(SpearMove, f64)>,
     raven: Option<(RavenCue, f64)>,
     shuriken: ShurikenCues,
+    jump: JumpCues,
 }
 
 impl SoundCues {
-    fn route<'a>(&mut self, name: &'a str, now_ms: f64) -> &'a str {
+    fn route_event<'a>(&mut self, name: &'a str, at: f64, buttons: EventButtons, kunai_equipped: bool) -> &'a str {
+        if let Some(generic) = quickitems::generic_cue(name) {
+            return if self.items.blocks_generic(at, buttons.up) { quickitems::GENERIC_BLOCKED } else { generic };
+        }
+        if let Some(landing) = self.jump.route(name, at, &buttons) {
+            return landing;
+        }
+        self.route_sound(name, at, kunai_equipped)
+    }
+
+    #[cfg(test)]
+    fn route<'a>(&mut self, name: &'a str, at: f64) -> &'a str {
+        self.route_sound(name, at, false)
+    }
+
+    fn route_sound<'a>(&mut self, name: &'a str, now_ms: f64, kunai_equipped: bool) -> &'a str {
+        if let Some(effect) = self.items.route(name, now_ms) {
+            return effect;
+        }
         if let Some(cast) = PendingFirecracker::from_cast(name, now_ms) {
             self.firecrackers.retain(|pending| now_ms - pending.at <= pending.latest_ms);
             self.firecrackers.push_back(cast);
             return name;
         }
-        if let Some(effect) = self.shuriken.route(name, now_ms) {
+        if let Some(effect) = self.shuriken.route(name, now_ms, kunai_equipped) {
             return effect;
         }
         match name {
@@ -475,26 +569,7 @@ impl SoundCues {
                     }
                 }
             }
-            "item.dousing_powder.start" => self.pending = Some((ItemUse::Powder, now_ms)),
-            "item.ceramic_shard.start" => self.pending = Some((ItemUse::CeramicShard, now_ms)),
-            "item.gourd.start" | "item.pellet.start" | "item.gachiin.start" => self.pending = None,
-            "s000300042" => {
-                if let Some((ItemUse::Powder, at)) = self.pending {
-                    self.pending = None;
-                    if (0.0..=1450.0).contains(&(now_ms - at)) {
-                        return "item.dousing_powder.used";
-                    }
-                }
-            }
-            "c228004001" => {
-                if let Some((ItemUse::CeramicShard, at)) = self.pending {
-                    self.pending = None;
-                    if (0.0..=900.0).contains(&(now_ms - at)) {
-                        return "item.ceramic_shard.thrown";
-                    }
-                }
-                self.shuriken.confirm_tap_launch(now_ms);
-            }
+            "c228004001" => self.shuriken.confirm_tap_launch(now_ms),
             _ => {}
         }
         name
@@ -565,14 +640,22 @@ impl Link {
 
     /// A number from the details, e.g. `emblems=12`.
     fn number(&self, key: &str) -> Option<i32> {
-        self.text.split(' ').find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse().ok())
+        Self::number_in(&self.text, key)
     }
 
-    fn r2_profile(&self, now: i64) -> Option<i32> {
+    fn number_in(state: &str, key: &str) -> Option<i32> {
+        state.split(' ').find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse().ok())
+    }
+
+    fn active_tool(&self, now: i64) -> Option<i32> {
         if self.at == 0 || ms(now - self.at) >= LINK_LOST_MS || !self.text.starts_with("play ") {
             return None;
         }
-        match self.number("tool=")? {
+        self.number("tool=")
+    }
+
+    fn r2_profile(&self, now: i64) -> Option<i32> {
+        match self.active_tool(now)? {
             71000..=71999 => Some(71),
             73000 | 73100 | 73200 | 73300 => Some(73),
             76000..=76999 => Some(76),
@@ -612,6 +695,122 @@ fn button_names(b: u32) -> Vec<&'static str> {
         }
     }
     v
+}
+
+struct ButtonHistory {
+    previous: u32,
+    pressed: HashMap<&'static str, i64>,
+    observed: bool,
+    /// The last Cross edge made while Circle was already held, and when that hold began.
+    sprint_jump: Option<(i64, i64)>,
+}
+
+impl Default for ButtonHistory {
+    fn default() -> Self {
+        Self { previous: 8, pressed: HashMap::new(), observed: false, sprint_jump: None }
+    }
+}
+
+impl ButtonHistory {
+    fn update(&mut self, buttons: u32, at: i64) -> bool {
+        let (now, was) = (button_names(buttons), button_names(self.previous));
+        for name in now.iter().filter(|name| !was.contains(name)) {
+            self.pressed.insert(name, at);
+        }
+        if now.contains(&"cross") && !was.contains(&"cross") {
+            self.sprint_jump = self.pressed.get("circle").filter(|_| was.contains(&"circle"))
+                .map(|circle| (at, *circle));
+        }
+        self.previous = buttons;
+        self.observed = true;
+        now.contains(&"up") && !was.contains(&"up")
+    }
+
+    fn sprint_jump_at(&self, at: i64, to_ms: impl Fn(i64) -> f64) -> bool {
+        self.sprint_jump.is_some_and(|(cross, circle)| {
+            to_ms(cross - circle) >= 400.0 && (0.0..=500.0).contains(&to_ms(at - cross))
+        })
+    }
+
+    fn for_event(&self, name: &str, at: i64, to_ms: impl Fn(i64) -> f64) -> EventButtons {
+        if quickitems::generic_cue(name).is_some() {
+            return EventButtons { up: self.pressed.get("up").copied().map(to_ms), ..EventButtons::default() };
+        }
+        if !matches!(name, "c000006502" | "c000006503") {
+            return EventButtons::default();
+        }
+        let circle = self.pressed.get("circle").filter(|press| (0.0..=400.0).contains(&to_ms(at - **press)));
+        let sprinting = self.sprint_jump_at(at, &to_ms);
+        let jump = self.pressed.get("cross").copied().filter(|cross| {
+            (0.0..=550.0).contains(&to_ms(at - cross)) && (name != "c000006503" || sprinting)
+                && !circle.is_some_and(|press| *press >= *cross)
+        }).map(|cross| (cross, sprinting));
+        EventButtons { jump, dodge: circle.is_some(), ..EventButtons::default() }
+    }
+}
+
+#[derive(Default)]
+struct RuleHistory {
+    fired: HashMap<String, i64>,
+    heard: HashMap<String, i64>,
+    buttons: ButtonHistory,
+    generic_item_feedback: Option<i64>,
+}
+
+impl RuleHistory {
+    fn record_fire(&mut self, effect: &Effect, at: i64) {
+        self.fired.insert(effect.label.clone(), at);
+        if effect.label == GENERIC_ITEM_LABEL && effect.pattern != 0 && effect.strength > 0.0 {
+            self.generic_item_feedback = Some(at);
+        }
+    }
+
+    fn generic_item_already_fired(&self, at: i64, to_ms: impl Fn(i64) -> f64) -> bool {
+        let Some(press) = self.buttons.pressed.get("up") else { return false };
+        // A raw release can still match a legacy effect when the action marker was absent.
+        // Keep one feedback for this press if its generic cue already played.
+        (0.0..=quickitems::REPORT_MS).contains(&to_ms(at - press))
+            && self.generic_item_feedback.is_some_and(|fired| (*press..=at).contains(&fired))
+    }
+
+    fn matches_event(&self, effect: &Effect, name: &str, at: i64, to_ms: impl Fn(i64) -> f64) -> bool {
+        if matches!((name, effect.label.as_str()), ("s000300042", "喝葫芦") | ("s000300043", "药丸") | ("s000310061", "月影糖"))
+            && self.generic_item_already_fired(at, &to_ms)
+        {
+            return false;
+        }
+        effect.matches(name)
+            || (name == ALT_LANDING && effect.label == "落地" && effect.matches("c000013030"))
+            || (name == "c000006503" && effect.label == "跳跃" && effect.matches("c000006502")
+                && self.buttons.sprint_jump_at(at, to_ms))
+    }
+
+    /// The reason a matching rule is ineligible, before playback priority is considered.
+    fn blocked(&self, effect: &Effect, now: i64, to_ms: impl Fn(i64) -> f64, input: bool) -> Option<&'static str> {
+        if !effect.enabled {
+            return Some("disabled");
+        }
+        if !effect.needs_button.is_empty() {
+            if !input {
+                return Some("insufficient-input");
+            }
+            let recent = self.buttons.pressed.get(effect.needs_button.as_str())
+                .is_some_and(|at| (0.0..=effect.button_ms).contains(&to_ms(now - at)));
+            if !recent {
+                return Some("no-recent-press");
+            }
+        }
+        if self.fired.get(&effect.label).is_some_and(|at| to_ms(now - at) < effect.min_gap_ms) {
+            return Some("cooldown");
+        }
+        if !effect.after.is_empty() && !self.heard.get(&effect.after).is_some_and(|at| to_ms(now - at) <= effect.after_ms) {
+            return Some("missing-prerequisite");
+        }
+        if effect.quiet(&self.heard, now, to_ms) {
+            return Some("quiet-window");
+        }
+        None
+    }
 }
 
 impl Engine {
@@ -670,7 +869,7 @@ impl Engine {
 
     fn kick_trigger(&mut self, t: &Trigger) {
         let now = qpc();
-        if !t.after.is_empty() && !self.heard.get(&t.after).map_or(false, |h| ms(now - h) <= t.after_ms) {
+        if !t.after.is_empty() && !self.rules.heard.get(&t.after).map_or(false, |h| ms(now - h) <= t.after_ms) {
             return;
         }
         let b = trigger::build(&t.kick_mode, t.start, t.end, t.kick_strength, t.kick_freq);
@@ -688,10 +887,6 @@ impl Engine {
         let active = self.last_packet != 0 && ms(now - self.last_packet) < 10_000.0;
         self.trig.game_active.store(active, SeqCst);
         self.trig.set_ready(self.link.ready(now));
-    }
-
-    fn button_ok(&self, name: &str, within: f64, now: i64) -> bool {
-        name.is_empty() || self.pressed.get(name).map_or(false, |t| ms(now - t) <= within)
     }
 
     /// Which recording to play for this hit.
@@ -718,9 +913,9 @@ impl Engine {
         k
     }
 
-    fn fire(&mut self, i: usize) {
+    fn fire(&mut self, i: usize, at: i64) {
         let e = self.cfg.effects[i].clone();
-        self.fired.insert(e.label.clone(), qpc());
+        self.rules.record_fire(&e, at);
         if self.console {
             println!("  {}", e.label);
         }
@@ -779,9 +974,14 @@ impl Engine {
     }
 
     /// Returns the label of the effect that fired, if any.
-    fn on_event(&mut self, name: &str) -> Option<String> {
+    fn on_event(&mut self, name: &str, at: i64) -> Option<String> {
         let now = qpc();
-        let routed = self.sound_cues.route(name, ms(now));
+        let buttons = self.rules.buttons.for_event(name, at, ms);
+        let kunai_equipped = self.link.active_tool(now) == Some(PHANTOM_KUNAI);
+        let routed = self.sound_cues.route_event(name, ms(at), buttons, kunai_equipped);
+        if matches!(routed, quickitems::GENERIC_BLOCKED | quickitems::RELEASE_IGNORED | DUPLICATE_LANDING) {
+            return None;
+        }
         if name == "s000303020" && routed == "prosthetic.mist_raven" {
             self.raven_travel = Some(RavenTravel {
                 blink_at: now,
@@ -799,16 +999,12 @@ impl Engine {
         let name = routed;
         let (cur_prio, cur_end) = self.playing;
         let hit = self.cfg.effects.iter().position(|e| {
-            e.enabled
-                && (e.pattern == 0 || e.priority >= cur_prio || now >= cur_end)
-                && e.matches(name)
-                && self.button_ok(&e.needs_button, e.button_ms, now)
-                && self.fired.get(&e.label).map_or(true, |t| ms(now - t) >= e.min_gap_ms)
-                && (e.after.is_empty() || self.heard.get(&e.after).map_or(false, |t| ms(now - t) <= e.after_ms))
-                && !e.quiet(&self.heard, now, ms)
+            (e.pattern == 0 || e.priority >= cur_prio || now >= cur_end)
+                && self.rules.matches_event(e, name, at, ms)
+                && self.rules.blocked(e, at, ms, true).is_none()
         });
         if self.cfg.effects.iter().any(|e| e.after == name || e.quiet_after == name) || self.cfg.triggers.iter().any(|t| t.after == name) {
-            self.heard.insert(name.to_string(), now);
+            self.rules.heard.insert(name.to_string(), at);
         }
         for t in self.cfg.triggers.clone() {
             if t.enabled && !t.event.is_empty() && t.event == name {
@@ -816,7 +1012,7 @@ impl Engine {
             }
         }
         let i = hit?;
-        self.fire(i);
+        self.fire(i, at);
         Some(self.cfg.effects[i].label.clone())
     }
 }
@@ -880,6 +1076,23 @@ fn listen() -> std::io::Result<Packets> {
     Ok(net_rx)
 }
 
+struct GameSound {
+    at: i64,
+    name: String,
+    age_ms: f64,
+    distance: f64,
+}
+
+impl GameSound {
+    fn log(&self, out: &mut impl Write, label: &str) {
+        let _ = writeln!(out, "{}\tS\t{}\t{:.2}\t{label}\t{:.2}", self.at, self.name, self.age_ms, self.distance);
+    }
+
+    fn apply(&self, engine: &mut Engine, out: &mut impl Write) {
+        self.log(out, &engine.on_event(&self.name, self.at).unwrap_or_default());
+    }
+}
+
 fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Result<()> {
     let say = |s: String| {
         if opts.console {
@@ -907,7 +1120,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
 
     let (tx, rx) = std::sync::mpsc::channel::<(i64, u32)>();
     let trig_ctl = Arc::new(TriggerCtl::new((2.0 * qpf()) as i64)); // re-send resting effects every 2 s
-    let mut e = Engine { stream: None, pad: None, console: opts.console, recent: VecDeque::new(), fired_count: 0, buttons: tx, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, fired: HashMap::new(), heard: HashMap::new(), pressed: HashMap::new(), playing: (0, 0), foot_left: false, trig: trig_ctl, last_packet: 0, link: Link::default(), r2_profile: None, sound_cues: SoundCues::default(), raven_travel: None };
+    let mut e = Engine { stream: None, pad: None, console: opts.console, recent: VecDeque::new(), fired_count: 0, buttons: tx, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, rules: RuleHistory::default(), playing: (0, 0), foot_left: false, trig: trig_ctl, last_packet: 0, link: Link::default(), r2_profile: None, sound_cues: SoundCues::default(), raven_travel: None };
     e.apply_settings();
     let (p, s) = e.connect();
     if let Err(err) = p {
@@ -936,9 +1149,9 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
         println!("等待游戏事件……（保持这个程序在运行）");
     }
     writeln!(f, "# stream {desc} pad {}", e.pad.is_some()).ok();
-    let mut prev_buttons: u32 = 8;
     let (t0, mut got) = (qpc(), 0u64);
     let (mut last_flush, mut last_cfg, mut last_conn) = (qpc(), qpc(), qpc());
+    let mut pending_item_sounds: VecDeque<GameSound> = VecDeque::new();
     let mut stop = false;
     while !stop && ms(qpc() - t0) < opts.secs as f64 * 1000.0 {
         let packet = match &net {
@@ -954,6 +1167,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
             if kind == Some("M") {
                 p.next();
                 let first = e.link.text.is_empty();
+                let was_playing = e.link.text.starts_with("play ");
                 if e.link.take(p, now) {
                     writeln!(f, "{now}\tM\t{}", e.link.text).ok();
                 }
@@ -961,6 +1175,12 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                     e.last_packet = now;
                 }
                 if !e.link.text.starts_with("play ") {
+                    if was_playing {
+                        for sound in pending_item_sounds.drain(..) {
+                            sound.log(&mut f, "");
+                        }
+                        e.rules.generic_item_feedback = None;
+                    }
                     e.sound_cues = SoundCues::default();
                     e.raven_travel = None;
                 }
@@ -971,7 +1191,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 let sent = p.next().and_then(|t| t.parse::<i64>().ok());
                 if let (Some(sent), Some(name)) = (sent, p.next()) {
                     let age = ms(now - sent);
-                    if matches!(name,
+                    if (quickitems::item_start(name).is_some() || matches!(name,
                         "prosthetic.firecracker" | "prosthetic.umbrella" | "prosthetic.axe.swing"
                         | "prosthetic.axe.upgrade.windup" | "prosthetic.axe.sparking.windup" | "prosthetic.axe.lazulite.windup"
                         | "prosthetic.firecracker.cast" | "prosthetic.umbrella.open"
@@ -991,11 +1211,9 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                         | "prosthetic.divine.charge" | "prosthetic.divine.cast" | "prosthetic.whistle.cast"
                         | "prosthetic.whistle.mountain.tap_start" | "prosthetic.whistle.malcontent.tap_start"
                         | "prosthetic.whistle.mountain.echo_armed" | "prosthetic.whistle.malcontent.echo_armed"
-                        | "prosthetic.upgrade.activate"
-                        | "item.gourd.start" | "item.dousing_powder.start" | "item.ceramic_shard.start"
-                        | "item.pellet.start" | "item.gachiin.start"
-                    ) && (0.0..=250.0).contains(&age) {
-                        let label = e.on_event(name).unwrap_or_default();
+                        | "prosthetic.upgrade.activate" | "item.cancel"
+                    )) && (0.0..=250.0).contains(&age) {
+                        let label = e.on_event(name, now).unwrap_or_default();
                         writeln!(f, "{now}\tA\t{name}\t{age:.2}\t{label}").ok();
                     }
                 }
@@ -1003,12 +1221,24 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 let (t, name) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
                 let sent: i64 = t.parse().unwrap_or(now);
                 e.last_packet = now;
-                let label = e.on_event(name).unwrap_or_default();
+                let sound = GameSound {
+                    at: now,
+                    name: name.into(),
+                    age_ms: ms(now - sent),
+                    distance: p.next().unwrap_or("0").parse().unwrap_or(0.0),
+                };
+                let can_get_item_start = e.link.text.starts_with("play ") && ms(now - e.link.at) < LINK_LOST_MS;
+                if can_get_item_start && quickitems::generic_cue(name).is_some() {
+                    // The animation marker and the sound have independent senders. Give the
+                    // marker time to arrive before emitting the otherwise unchanged fallback.
+                    pending_item_sounds.push_back(sound);
+                } else {
+                    sound.apply(&mut e, &mut f);
+                }
                 got += 1;
                 if got == 1 {
                     say(format!("已收到第一个游戏事件：{name}"));
                 }
-                writeln!(f, "{now}\tS\t{name}\t{:.2}\t{label}\t{:.2}", ms(now - sent), p.next().unwrap_or("0").parse::<f64>().unwrap_or(0.0)).ok();
             }
         }
         if let Some(travel) = &mut e.raven_travel {
@@ -1020,7 +1250,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 e.raven_travel = None;
             }
             if let Some(name) = action {
-                let label = e.on_event(name).unwrap_or_default();
+                let label = e.on_event(name, now).unwrap_or_default();
                 writeln!(f, "{now}\tA\t{name}\t0.00\t{label}").ok();
             }
         }
@@ -1085,12 +1315,12 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
         }
         e.service_triggers();
         while let Ok((t, b)) = rx.try_recv() {
-            let (now_names, was) = (button_names(b), button_names(prev_buttons));
-            for n in now_names.iter().filter(|n| !was.contains(n)) {
-                e.pressed.insert(n, t);
-            }
-            prev_buttons = b;
+            e.rules.buttons.update(b, t);
             writeln!(f, "{t}\tBTN\t{b:06X}\t\t\t").ok();
+        }
+        let now = qpc();
+        while pending_item_sounds.front().is_some_and(|sound| ms(now - sound.at) >= quickitems::FALLBACK_GRACE_MS) {
+            pending_item_sounds.pop_front().unwrap().apply(&mut e, &mut f);
         }
         if let Ok(mut s) = status.try_lock() {
             let now = qpc();
@@ -1113,6 +1343,9 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
             last_flush = qpc();
         }
     }
+    for sound in pending_item_sounds {
+        sound.log(&mut f, "");
+    }
     let _ = f.flush();
     // Leave the controller as it was found. The report loop may still be about to write, so it is
     // told first, and the last word is ours.
@@ -1132,47 +1365,376 @@ pub fn replay() {
     let path = std::env::args().nth(2).expect("log path");
     let text = std::fs::read_to_string(&path).expect("read log");
     let cfg = Config::load();
+    replay_log(&text, &cfg, &mut std::io::stdout().lock()).expect("write replay");
+}
+
+const GENERIC_ITEM_LABEL: &str = "使用道具";
+// The association window for diagnostics only. SoundCues and the rule gates still decide selection.
+const ITEM_PRESS_LINK_MS: f64 = 100.0;
+
+struct ReplayItem {
+    anchor: f64,
+    start: Option<(f64, &'static quickitems::Item)>,
+    up: Option<f64>,
+    input: bool,
+    generic: Vec<String>,
+    specific: Vec<String>,
+}
+
+impl ReplayItem {
+    fn new(anchor: f64, input: bool) -> Self {
+        Self { anchor, input, start: None, up: None, generic: vec![], specific: vec![] }
+    }
+
+    fn time(&self) -> f64 {
+        self.start.map_or(self.anchor, |(at, _)| at)
+    }
+
+    fn report(self, out: &mut impl Write) -> std::io::Result<()> {
+        if self.start.is_none() && self.generic.is_empty() {
+            return Ok(());
+        }
+        let label = self.start.map_or("unknown", |(_, item)| item.label);
+        let up = match self.up {
+            Some(t) => format!("{:.3}s", t / 1000.0),
+            None if self.input => "no-linked-press".into(),
+            None => "insufficient-input".into(),
+        };
+        let specific = match self.start {
+            Some((_, item)) if item.event.is_none() => "empty",
+            Some(_) => "no-release-cue",
+            None => "unknown-item",
+        };
+        writeln!(out, "{:.3}\titem\t{label}\tup={up}\tgeneric={}\tspecific={}", self.time() / 1000.0,
+            if self.generic.is_empty() { "no-cue".into() } else { self.generic.join(", ") },
+            if self.specific.is_empty() { specific.into() } else { self.specific.join(", ") })
+    }
+}
+
+fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result<()> {
     let mut sound_cues = SoundCues::default();
-    let mut fired: HashMap<String, f64> = HashMap::new();
-    let mut heard: HashMap<String, f64> = HashMap::new();
+    let mut rules = RuleHistory::default();
+    let mut item: Option<ReplayItem> = None;
+    let mut found_buttons = false;
+    let mut left_play = None;
+    let mut in_play = false;
+    let mut kunai_equipped = false;
     let qpc_header = text.lines().next().and_then(|line| line.strip_prefix("# companion qpf="))
         .and_then(|line| line.split_once(" qpc="))
         .and_then(|(freq, start)| Some((freq.parse::<f64>().ok()?, start.parse::<i64>().ok()?)))
         .filter(|(freq, _)| freq.is_finite() && *freq > 0.0);
-    for l in text.lines().filter(|l| !l.starts_with('#')) {
-        let c: Vec<&str> = l.split('\t').collect();
-        let &[at, kind, name, ..] = c.as_slice() else { continue };
-        let t = match (qpc_header, kind) {
-            (None, "START") => at.parse::<f64>().ok(),
-            (Some((freq, start)), "S" | "A") => at.parse::<i64>().ok().map(|at| at.saturating_sub(start) as f64 * 1000.0 / freq),
+    let to_ms = |ticks: i64| ticks as f64 * 1000.0 / qpc_header.map_or(1_000_000.0, |(freq, _)| freq);
+    // The companion records in processing order. A BTN row can carry an older timestamp than
+    // the preceding sound because the engine drains the input queue after processing UDP.
+    for line in text.lines() {
+        if line.starts_with("# controller pad=false") {
+            rules.buttons = ButtonHistory::default();
+            rules.generic_item_feedback = None;
+            if let Some(previous) = item.take() {
+                previous.report(out)?;
+            }
+        }
+        let mut fields = line.split('\t');
+        let (Some(at), Some(kind), Some(raw)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        if kind == "M" {
+            let was_playing = std::mem::replace(&mut in_play, raw.starts_with("play "));
+            kunai_equipped = in_play && Link::number_in(raw, "tool=") == Some(PHANTOM_KUNAI);
+            left_play = None;
+            if !in_play {
+                left_play = qpc_header.and_then(|(_, start)| at.parse::<i64>().ok().map(|at| at.saturating_sub(start)));
+                sound_cues = SoundCues::default();
+                if was_playing {
+                    rules.generic_item_feedback = None;
+                }
+                if let Some(previous) = item.take() {
+                    previous.report(out)?;
+                }
+            }
+        }
+        let at = match (qpc_header, kind) {
+            (None, "START") => at.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v * 1000.0).round() as i64),
+            (Some((_, start)), "S" | "A" | "BTN") => at.parse::<i64>().ok().map(|at| at.saturating_sub(start)),
             _ => None,
         };
-        if kind == "M" && !name.starts_with("play ") {
-            sound_cues = SoundCues::default();
+        let Some(at) = at else { continue };
+        let t = to_ms(at);
+        if item.as_ref().is_some_and(|use_| t - use_.time() > quickitems::REPORT_MS) {
+            item.take().unwrap().report(out)?;
         }
-        let Some(t) = t else { continue };
-        let name = sound_cues.route(name, t);
-        if let Some(e) = cfg.effects.iter().find(|e| {
-            e.enabled
-                && e.matches(name)
-                && e.needs_button.is_empty()
-                && fired.get(&e.label).map_or(true, |f| t - f >= e.min_gap_ms)
-                && (e.after.is_empty() || heard.get(&e.after).map_or(false, |h| t - h <= e.after_ms))
-                && !(e.quiet_after.len() > 0 && e.quiet_ms > 0.0 && heard.get(&e.quiet_after).is_some_and(|h| t - h <= e.quiet_ms))
-        }) {
-            fired.insert(e.label.clone(), t);
-            println!("{:.1}\t{}", t / 1000.0, e.label);
+        if kind == "BTN" {
+            if let Ok(buttons) = u32::from_str_radix(raw, 16) {
+                found_buttons = true;
+                if rules.buttons.update(buttons, at) {
+                    let attach = item.as_ref().is_some_and(|use_| use_.start.is_some() && use_.up.is_none()
+                        && (t - use_.anchor).abs() <= ITEM_PRESS_LINK_MS);
+                    if !attach {
+                        if let Some(previous) = item.replace(ReplayItem::new(t, true)) {
+                            previous.report(out)?;
+                        }
+                    }
+                    let use_ = item.as_mut().unwrap();
+                    use_.input = true;
+                    use_.up = Some(t);
+                }
+            }
+            continue;
+        }
+        if let Some(started) = quickitems::item_start(raw) {
+            let attach = item.as_ref().is_some_and(|use_| use_.start.is_none()
+                && use_.up.is_some_and(|up| (t - up).abs() <= ITEM_PRESS_LINK_MS));
+            if !attach {
+                if let Some(previous) = item.replace(ReplayItem::new(t, rules.buttons.observed)) {
+                    previous.report(out)?;
+                }
+            }
+            item.as_mut().unwrap().start = Some((t, started));
+        }
+
+        let generic = quickitems::generic_cue(raw).is_some();
+        let name = if generic && left_play.is_some_and(|cutoff| at < cutoff) {
+            quickitems::GENERIC_BLOCKED
+        } else {
+            sound_cues.route_event(raw, t, rules.buttons.for_event(raw, at, to_ms), kunai_equipped)
+        };
+        let blocked = |effect: &Effect| rules.blocked(effect, at, to_ms, rules.buttons.observed);
+        let selected = cfg.effects.iter().find(|e| {
+            !matches!(name, quickitems::GENERIC_BLOCKED | quickitems::RELEASE_IGNORED | DUPLICATE_LANDING)
+                && rules.matches_event(e, name, at, to_ms) && blocked(e).is_none()
+        });
+        let recorded = fields.nth(1); // Optional label written by the live companion after the age column.
+        let decision = |label: &str, cue: &str| {
+            let status = if name == quickitems::GENERIC_BLOCKED {
+                "suppressed"
+            } else {
+                match cfg.effects.iter().find(|e| e.label == label && e.matches(name)) {
+                    Some(effect) if !rules.matches_event(effect, name, at, to_ms) => "suppressed",
+                    Some(effect) => blocked(effect).unwrap_or_else(|| {
+                        if selected.is_some_and(|picked| std::ptr::eq(picked, effect)) { "selected" } else { "shadowed" }
+                    }),
+                    None => "rule-not-configured",
+                }
+            };
+            let live = match (qpc_header, recorded) {
+                (Some(_), Some("")) => " recorded=none".to_string(),
+                (Some(_), Some(label)) => format!(" recorded={label}"),
+                _ => String::new(),
+            };
+            format!("{status}@{:.3}s({cue}{live})", t / 1000.0)
+        };
+        if generic {
+            let result = decision(GENERIC_ITEM_LABEL, raw);
+            if let Some(use_) = &mut item {
+                use_.generic.push(result);
+            } else {
+                let mut standalone = ReplayItem::new(t, rules.buttons.observed);
+                standalone.generic.push(result);
+                standalone.report(out)?;
+            }
+        }
+        if let Some(use_) = &mut item {
+            if let Some((_, started)) = use_.start.filter(|(_, started)| started.event == Some(name)) {
+                use_.specific.push(decision(started.label, name));
+            }
+        }
+        if let Some(e) = selected {
+            rules.record_fire(e, at);
+            writeln!(out, "{:.1}\t{}", t / 1000.0, e.label)?;
         }
         if cfg.effects.iter().any(|e| e.after == name || e.quiet_after == name) {
-            heard.insert(name.into(), t);
+            rules.heard.insert(name.into(), at);
         }
     }
+    if let Some(previous) = item {
+        previous.report(out)?;
+    }
+    if !found_buttons {
+        writeln!(out, "# item replay: insufficient-input (no valid BTN records)")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{button_names, Link, Ready};
     use crate::qpf;
+
+    fn replay_text(log: &str) -> String {
+        let mut output = Vec::new();
+        super::replay_log(log, &super::Config::parse(crate::config::DEFAULT), &mut output).unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn replay_checks_the_up_edge_and_cooldown_for_unidentified_items() {
+        let output = replay_text(concat!(
+            "# companion qpf=2000 qpc=20000\n",
+            "20000\tBTN\t000008\n",
+            "20200\tBTN\t000001\n", // diagonal up-right
+            "20260\tBTN\t000007\n", // up is still held as the hat goes to up-left
+            "20300\tS\tc000008100\t0.10\t使用道具\n",
+            "21400\tS\tc000008100\t0.10\t\n", // exactly 600 ms after the press
+            "21402\tS\tc000008100\n", // outside the window even though up is held
+            "24000\tBTN\t000008\n",
+            "24100\tBTN\t000000\n",
+            "24120\tS\tc000006506\n",
+        ));
+        assert!(output.contains("up=0.100s\tgeneric=selected@0.150s(c000008100 recorded=使用道具)"));
+        assert!(output.contains("cooldown@0.700s(c000008100 recorded=none)"));
+        assert!(output.contains("no-recent-press@0.701s(c000008100)"));
+        assert!(output.contains("generic=selected@2.060s(c000006506)"));
+    }
+
+    #[test]
+    fn replay_uses_the_sprint_takeoff_cue_only_after_a_jump_during_a_circle_hold() {
+        let output = replay_text(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1100\tBTN\t000048\n",
+            "1900\tBTN\t000068\n", // Cross after holding Circle for 800 ms
+            "2070\tBTN\t000008\n", // may release Circle before the takeoff cue
+            "2211\tS\tc000006503\n",
+            "3182\tS\tc000006502\n", // the later shared sound marks the sprint landing
+            "3600\tS\tc000006503\n", // another sound without a new Cross edge
+            "3800\tBTN\t000028\n", // an ordinary jump still uses the shared cue
+            "4040\tS\tc000006502\n",
+        ));
+        let labels: Vec<_> = output.lines().filter(|line| !line.contains("\titem\t")).collect();
+        assert_eq!(labels, ["1.2\t跳跃", "2.2\t落地", "3.0\t跳跃"]);
+    }
+
+    #[test]
+    fn replay_pairs_the_standing_landing_and_keeps_the_original_contact_cue() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1030\tS\tc000003030\n", // also used outside jumps
+            "1100\tBTN\t000028\n",
+            "1210\tBTN\t000008\n",
+            "1347\tS\tc000006502\n",
+            "2184\tS\tc000003030\n",
+            "2340\tS\tc000013030\n", // duplicate contact on the same jump
+            "2800\tS\tc000013030\n", // the original independent landing cue still works
+        );
+        let mut cfg = super::Config::parse(crate::config::DEFAULT);
+        for effect in &mut cfg.effects {
+            if effect.label == "跳跃" {
+                effect.enabled = false;
+            } else if effect.label == "落地" {
+                effect.min_gap_ms = 0.0;
+            }
+        }
+        let mut out = Vec::new();
+        super::replay_log(log, &cfg, &mut out).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(output.lines().collect::<Vec<_>>(), ["1.2\t落地", "1.8\t落地"]);
+    }
+
+    #[test]
+    fn a_fresh_dodge_at_the_end_of_a_sprint_jump_keeps_its_effect() {
+        let output = replay_text(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000048\n",
+            "1700\tBTN\t000068\n",
+            "1800\tBTN\t000048\n",
+            "2011\tS\tc000006503\n",
+            "2800\tBTN\t000008\n",
+            "2910\tBTN\t000048\n",
+            "2960\tS\tc000006502\n",
+        ));
+        assert_eq!(output.lines().collect::<Vec<_>>(), ["1.0\t跳跃", "2.0\t闪避"]);
+    }
+
+    #[test]
+    fn replay_reports_suppression_for_a_cue_queued_before_the_marker() {
+        let output = replay_text(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1100\tBTN\t000000\n",
+            "1160\tA\titem.dousing_powder.start\n",
+            "1130\tS\tc000008100\t0.10\t使用道具\n",
+            "2610\tS\ts000300042\n", // exactly 1450 ms from the powder start
+        ));
+        assert!(output.contains("灭火粉\tup=0.100s\tgeneric=suppressed@0.130s(c000008100 recorded=使用道具)\tspecific=selected@1.610s(item.dousing_powder.used)"));
+    }
+
+    #[test]
+    fn disabling_a_known_feedback_cannot_reenable_the_generic_rule() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1100\tBTN\t000000\n",
+            "1120\tA\titem.ungo.start\n",
+            "1450\tS\tc000006506\n",
+            "2240\tS\ts000310051\n",
+            "2270\tS\ts000310051\n",
+        );
+        let mut cfg = super::Config::parse(crate::config::DEFAULT);
+        cfg.effects.iter_mut().find(|e| e.label == "月影糖").unwrap().enabled = false;
+        let mut out = Vec::new();
+        super::replay_log(log, &cfg, &mut out).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("generic=suppressed@0.450s(c000006506)\tspecific=disabled@1.240s(s000310061)"));
+        assert!(!output.lines().any(|line| line.ends_with("\t使用道具") || line.ends_with("\t月影糖")));
+    }
+
+    #[test]
+    fn a_generic_feedback_blocks_the_raw_dedicated_fallback_for_the_same_press() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tM\tplay L2=No R2=Yes tool=70300\n",
+            "1100\tBTN\t000000\n",
+            "1168\tBTN\t000008\n",
+            "1286\tS\tc000008100\n",
+            "1748\tBTN\t000002\n", // switching slots doesn't press Up again
+            "1816\tBTN\t000008\n",
+            "2229\tS\ts000300042\n", // raw release after a missing action marker
+            "3100\tBTN\t000000\n",
+            "3200\tBTN\t000008\n",
+            "3840\tS\ts000300042\n", // a distinct use can still use the raw sound
+        );
+        let output = replay_text(log);
+        let labels: Vec<_> = output.lines().filter(|line| !line.contains("\titem\t")).collect();
+        assert_eq!(labels, ["0.3\t使用道具", "2.8\t喝葫芦"]);
+
+        let mut cfg = super::Config::parse(crate::config::DEFAULT);
+        cfg.effects.iter_mut().find(|e| e.label == super::GENERIC_ITEM_LABEL).unwrap().strength = 0.0;
+        let mut out = Vec::new();
+        super::replay_log(log, &cfg, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("1.2\t喝葫芦\n"));
+    }
+
+    #[test]
+    fn replay_does_not_join_items_across_idle() {
+        let output = replay_text(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1050\tA\titem.ceramic_shard.start\n",
+            "1060\tS\tc000006505\n",
+            "1040\tBTN\t000000\n", // read by the engine after the cue
+            "1100\tM\tidle L2=No R2=No\n",
+            "1200\tS\tc228004001\n", // the shard marker was cleared
+        ));
+        assert!(output.contains("陶片\tup=0.040s\tgeneric=suppressed@0.060s(c000006505)\tspecific=no-release-cue"));
+        assert!(output.contains("0.2\t手里剑·射出\n"));
+    }
+
+    #[test]
+    fn replay_marks_missing_buttons_in_both_log_formats() {
+        let output = replay_text(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1010\tBTN\tbad-data\n",
+            "1100\tA\titem.pellet.start\n",
+            "1200\tS\tc000008100\n",
+            "1900\tS\ts000300043\n",
+        ));
+        assert!(output.contains("药丸\tup=insufficient-input\tgeneric=suppressed@0.200s(c000008100)\tspecific=selected@0.900s(s000300043)"));
+        assert!(output.contains("# item replay: insufficient-input (no valid BTN records)"));
+
+        let output = replay_text(concat!("# sekiro logger\n", "100.00\tSTART\tc000006505\n", "800.00\tSTART\ts000310061\n"));
+        assert!(output.contains("unknown\tup=insufficient-input\tgeneric=insufficient-input@0.100s(c000006505)\tspecific=unknown-item"));
+        assert!(output.contains("0.8\t月影糖\n"));
+        assert!(output.contains("# item replay: insufficient-input (no valid BTN records)"));
+    }
 
     fn take(l: &mut Link, s: &str, now: i64) -> bool {
         l.take(s.split('\t'), now)
@@ -1187,7 +1749,7 @@ mod tests {
         assert_eq!(items.route(sound, 1150.0), "item.dousing_powder.used");
         items.route("item.dousing_powder.start", 2000.0);
         assert_eq!(items.route(sound, 3050.0), "item.dousing_powder.used");
-        assert_eq!(items.route(sound, 3100.0), sound, "the marker is consumed");
+        assert_eq!(items.route(sound, 3100.0), crate::quickitems::RELEASE_IGNORED, "a duplicate cannot fall through to gourd");
         items.route("item.dousing_powder.start", 4000.0);
         items.route("item.gourd.start", 4500.0);
         assert_eq!(items.route(sound, 5250.0), sound, "gourd supersedes an interrupted use");
@@ -1203,7 +1765,7 @@ mod tests {
         items.route("item.ceramic_shard.start", 100.0);
         assert_eq!(items.route("s000300042", 220.0), "s000300042", "unrelated cue keeps the marker");
         assert_eq!(items.route(sound, 650.0), "item.ceramic_shard.thrown");
-        assert_eq!(items.route(sound, 680.0), sound, "each throw consumes its marker");
+        assert_eq!(items.route(sound, 680.0), crate::quickitems::RELEASE_IGNORED, "a duplicate cannot fall through to shuriken");
         items.route("item.ceramic_shard.start", 1000.0);
         items.route("item.pellet.start", 1300.0);
         assert_eq!(items.route(sound, 1450.0), sound, "the next item supersedes an interrupted throw");
@@ -1292,8 +1854,8 @@ mod tests {
 
         cues.route("prosthetic.shuriken.tap", 2600.0);
         cues.route("item.ceramic_shard.start", 2630.0);
-        assert_eq!(cues.route("c228004001", 2725.0), "item.ceramic_shard.thrown");
-        assert_eq!(cues.route("z100000103", 2900.0), "z100000103");
+        assert_eq!(cues.route("c228004001", 3175.0), "item.ceramic_shard.thrown");
+        assert_eq!(cues.route("z100000103", 3350.0), "z100000103");
     }
 
     #[test]
@@ -1322,6 +1884,32 @@ mod tests {
         cues.route("prosthetic.shuriken.tap", 7319.0);
         assert_eq!(cues.route("s100304010", 7390.0), "s100304010");
         assert_eq!(cues.route("s000304005", 7910.0), "prosthetic.shuriken.kunai.butterflies");
+    }
+
+    #[test]
+    fn kunai_launch_bursts_recover_charged_chases_without_a_windup_marker() {
+        let mut cues = super::SoundCues::default();
+        let buttons = super::EventButtons::default;
+        let launch = "s100304010";
+        let butterfly = "s000304005";
+        assert_eq!(cues.route_event(launch, 100.0, buttons(), false), launch);
+        assert_eq!(cues.route_event(butterfly, 600.0, buttons(), true), butterfly, "a loose late cue cannot arm a chase");
+
+        assert_eq!(cues.route_event(launch, 1000.0, buttons(), true), launch);
+        assert_eq!(cues.route_event(launch, 1001.0, buttons(), true), launch, "duplicate launch does not arm a second shot");
+        for offset in 0..7 {
+            let expected = if offset == 4 { "prosthetic.shuriken.kunai.release" } else { butterfly };
+            assert_eq!(cues.route_event(butterfly, 1035.0 + offset as f64 / 10.0, buttons(), true), expected);
+        }
+        assert_eq!(cues.route_event(butterfly, 1557.0, buttons(), false), "prosthetic.shuriken.kunai.butterflies.charge");
+        assert_eq!(cues.route_event(butterfly, 1560.0, buttons(), false), butterfly);
+
+        assert_eq!(cues.route_event(launch, 3000.0, buttons(), true), launch);
+        for offset in 0..3 {
+            assert_eq!(cues.route_event(butterfly, 3035.0 + offset as f64 / 10.0, buttons(), true), butterfly);
+        }
+        assert_eq!(cues.route_event(butterfly, 3523.0, buttons(), true), "prosthetic.shuriken.kunai.butterflies");
+        assert_eq!(cues.route_event(butterfly, 3524.0, buttons(), true), butterfly);
     }
 
     #[test]

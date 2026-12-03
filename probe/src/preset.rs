@@ -136,6 +136,27 @@ mod tests {
     }
 
     #[test]
+    fn an_old_item_preset_keeps_its_keys_and_leaves_new_items_alone() {
+        let old_preset = "[effect:喝葫芦]\nstrength = 0.9\n[effect:灭火粉]\npattern = tap\n\
+            [effect:药丸]\nenabled = no\n[effect:陶片]\nstrength = 0.4\n[effect:月影糖]\nstrength = 0.6\n";
+        let mut upgraded = Doc::parse(DEFAULT);
+        upgraded.set("effect:油与灰烬团", "strength", "0.85");
+        for change in changes(old_preset, &upgraded.clone()) {
+            upgraded.set(&change.section, &change.key, &change.value);
+        }
+        let expect = |section: &str, key: &str, value: &str| {
+            assert_eq!(upgraded.get(section, key).as_deref(), Some(value));
+        };
+        expect("effect:喝葫芦", "strength", "0.9");
+        expect("effect:灭火粉", "pattern", "tap");
+        expect("effect:药丸", "enabled", "no");
+        expect("effect:陶片", "strength", "0.4");
+        expect("effect:月影糖", "strength", "0.6");
+        expect("effect:月影糖", "event", "s000310061");
+        expect("effect:油与灰烬团", "strength", "0.85");
+    }
+
+    #[test]
     fn foreign_sections_and_keys_are_ignored() {
         let d = Doc::parse(DEFAULT);
         let c = changes("[effect:不存在]\nstrength = 3\n[speaker]\nvolume = 9\n[effect:弹刀]\nevent = evil\nstrength = 0.5\n", &d);

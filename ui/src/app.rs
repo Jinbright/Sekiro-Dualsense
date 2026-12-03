@@ -208,10 +208,15 @@ impl App {
         if list.is_empty() {
             ui.weak("这里放你在设置文件里自己加的触感，现在还没有。");
         }
-        if page == Page::Tools {
-            for (index, (name, _)) in names::TOOL_FAMILIES.iter().enumerate() {
-                let first = list.iter().position(|e| names::tool_family(&e.label) == Some(index));
-                let last = list.iter().rposition(|e| names::tool_family(&e.label) == Some(index));
+        let groups = match page {
+            Page::Tools => Some(names::TOOL_FAMILIES),
+            Page::Items => Some(names::ITEM_FAMILIES),
+            _ => None,
+        };
+        if let Some(groups) = groups {
+            for (index, (name, labels)) in groups.iter().enumerate() {
+                let first = list.iter().position(|e| labels.contains(&e.label.as_str()));
+                let last = list.iter().rposition(|e| labels.contains(&e.label.as_str()));
                 if let (Some(first), Some(last)) = (first, last) {
                     ui.add_space(8.0);
                     ui.strong(*name);
@@ -234,17 +239,19 @@ impl App {
                 let s = section(&e.label);
                 let on = self.check(ui, &s, "enabled", "");
                 let display_name = names::effect_label(&e.label);
-                let label = match (family, display_name.split_once('·')) {
-                    (Some(index), Some((prefix, action))) if prefix == names::TOOL_FAMILIES[index].0 => action,
+                let label = match (page, family, display_name.split_once('·')) {
+                    (Page::Tools, Some(index), Some((prefix, action))) if prefix == names::TOOL_FAMILIES[index].0 => action,
                     _ => display_name,
                 };
                 let name = if on { RichText::new(label) } else { RichText::new(label).weak() };
                 ui.spacing_mut().slider_width = w;
                 let l = ui.label(name);
-                let l = if e.label == "琉璃之净火·喷射" {
-                    l.on_hover_text("弹簧式吹火筒、气长吹火筒和琉璃之净火共用此设置")
-                } else {
-                    l
+                let l = match e.label.as_str() {
+                    "琉璃之净火·喷射" => l.on_hover_text("弹簧式吹火筒、气长吹火筒和琉璃之净火共用此设置"),
+                    "喝葫芦" => l.on_hover_text("伤药葫芦和三种抗性葫芦共用此设置"),
+                    "灭火粉" => l.on_hover_text("解毒粉、灭火粉和驱怖粉共用此设置"),
+                    "月影糖" => l.on_hover_text("哼将糖、夜叉戮糖、哈将糖、刚躯糖和月隐糖共用此设置"),
+                    _ => l,
                 };
                 let done = self.bare_slider(ui, &s, "strength", l.id, 0.0..=3.0, 0.05);
                 let mut pattern = e.pattern;
