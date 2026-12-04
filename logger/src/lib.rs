@@ -19,6 +19,7 @@ mod gamemem;
 mod hook;
 #[cfg(feature = "memlog")]
 mod memlog;
+mod movement;
 mod sha256;
 mod state;
 
@@ -312,6 +313,7 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
         }
     };
     let t_start = std::time::Instant::now();
+    let game = gamemem::Game { m: gamemem::ThisProcess, base: gamemem::exe_base() };
     let mut last_flush = std::time::Instant::now();
     let mut diag = false;
     let _ = writeln!(w, "ms\tkind\tname\tgroup\tcategory\tdx\tdy\tdz\tside\tdetail");
@@ -323,6 +325,14 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
         }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Rec::Start { t, tid, ev, res, name, group, cat, pos, lis, fwd }) => {
+                let name = txt(&name);
+                let takeoff = movement::is_footstep_sound(&name) && gamemem::exe_verified()
+                    && movement::is_jump_takeoff(&game) && (0.0..=12.0).contains(&crate::ms(qpc() - t));
+                let (cue, routing) = if takeoff {
+                    (movement::TAKEOFF_CUE, " routed=movement.step.takeoff")
+                } else {
+                    (name.as_str(), "")
+                };
                 let (d, side) = match pos {
                     Some(p) => {
                         let d: Vec<f32> = (0..3).map(|i| p.0[i] - lis.0[i]).collect();
@@ -332,10 +342,10 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
                     }
                     None => ("\t\t".into(), String::new()),
                 };
-                let _ = writeln!(w, "{:.2}\tSTART\t{}\t{}\t{}\t{d}\t{side}\tres={res} tid={tid} ev={ev:x}", ms(t), txt(&name), txt(&group), txt(&cat));
+                let _ = writeln!(w, "{:.2}\tSTART\t{name}\t{}\t{}\t{d}\t{side}\tres={res} tid={tid} ev={ev:x}{routing}", ms(t), txt(&group), txt(&cat));
                 let dist = pos.map(|p| (0..3).map(|i| (p.0[i] - lis.0[i]).powi(2)).sum::<f32>().sqrt()).unwrap_or(0.0);
                 let pan = side.parse::<f32>().unwrap_or(0.0);
-                send(format!("S\t{t}\t{}\t{dist:.2}\t{pan:.2}", txt(&name)));
+                send(format!("S\t{t}\t{cue}\t{dist:.2}\t{pan:.2}"));
             }
             Ok(Rec::Stop { t, ev, immediate }) => {
                 let _ = writeln!(w, "{:.2}\tSTOP\t\t\t\t\t\t\t\tev={ev:x} imm={immediate}", ms(t));

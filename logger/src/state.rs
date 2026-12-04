@@ -10,6 +10,7 @@
 //! Confirmed tool activations use a separate datagram: A <qpc> <action>.
 
 use crate::gamemem::*;
+use crate::movement::{Landing, LANDING_CUE};
 use std::time::Duration;
 
 /// Goods ids as they appear in the inventory.
@@ -277,7 +278,7 @@ impl Report {
         let n = |v: Option<i32>| v.map_or("?".into(), |v| v.to_string());
         let (l, r) = (sign(&mut self.grapple, f.grapple, t), sign(&mut self.tool, f.tool_usable(), t));
         let slot = f.slot.map_or(String::new(), |s| format!(" slot={} handle={:x}", s.index, s.handle));
-        format!("play\t{l}\t{r}\ttool={} cost={} emblems={}{slot}", n(f.tool), n(f.cost), n(f.emblems))
+        format!("play\t{l}\t{r}\ttool={} cost={} emblems={}{slot} landing=1", n(f.tool), n(f.cost), n(f.emblems))
     }
 }
 
@@ -659,7 +660,7 @@ pub fn start(dest: &'static str) {
 }
 
 fn run(send: &impl Fn(&str)) {
-    if exe_hash().map_or(true, |h| h != EXE_SHA256) {
+    if !verify_exe() {
         return;
     }
     let mut w = Watcher::new(Game { m: ThisProcess, base: exe_base() });
@@ -673,10 +674,12 @@ fn run(send: &impl Fn(&str)) {
     let mut items = QuickItemStarts::default();
     let (mut last, mut sent_at) = (String::new(), f64::MIN);
     let mut contact = ContactReport::default();
+    let mut landing = Landing::default();
     loop {
         let clock = crate::qpc();
         let t = crate::ms(clock);
         let player = w.g.player().ok();
+        let landed = landing.poll(t, &w.g, player.as_ref());
         let f = player.as_ref().map(|p| w.read_player(p, t));
         let held = player.as_ref().and_then(|p| {
             // Game-side prosthetic action, including remapped controls.
@@ -690,6 +693,9 @@ fn run(send: &impl Fn(&str)) {
             send(&format!("M\t{clock}\t{line}"));
             last = line;
             sent_at = t;
+        }
+        if landed {
+            send(&format!("A\t{clock}\t{LANDING_CUE}"));
         }
         let tool = f.as_ref().and_then(|facts| facts.tool);
         let axe = player.as_ref().filter(|_| tool.is_some_and(is_loaded_axe));
@@ -1285,11 +1291,11 @@ mod tests {
     fn report_lines() {
         let mut r = Report::default();
         let f = Facts { grapple: Some(true), tool: Some(70000), cost: Some(1), emblems: Some(3), slot: None };
-        assert_eq!(r.line(Some(&f), 0.0), "play\t0\t0\ttool=70000 cost=1 emblems=3");
-        assert_eq!(r.line(Some(&f), 24.0), "play\t1\t1\ttool=70000 cost=1 emblems=3");
+        assert_eq!(r.line(Some(&f), 0.0), "play\t0\t0\ttool=70000 cost=1 emblems=3 landing=1");
+        assert_eq!(r.line(Some(&f), 24.0), "play\t1\t1\ttool=70000 cost=1 emblems=3 landing=1");
         assert_eq!(r.line(None, 32.0), "idle\t0\t0\t");
-        assert_eq!(r.line(Some(&f), 40.0), "play\t0\t0\ttool=70000 cost=1 emblems=3", "loading resets the debouncing");
-        assert_eq!(r.line(Some(&Facts::default()), 48.0), "play\t?\t?\ttool=? cost=? emblems=?");
+        assert_eq!(r.line(Some(&f), 40.0), "play\t0\t0\ttool=70000 cost=1 emblems=3 landing=1", "loading resets the debouncing");
+        assert_eq!(r.line(Some(&Facts::default()), 48.0), "play\t?\t?\ttool=? cost=? emblems=? landing=1");
     }
 
     #[test]

@@ -67,6 +67,7 @@ pub struct Sampler<M: Mem> {
     pub out: Vec<Line>,
     pub suppressed: u64,
     pub flags_module: u64,
+    player_animation: Option<u64>,
 }
 
 impl<M: Mem> Sampler<M> {
@@ -82,6 +83,7 @@ impl<M: Mem> Sampler<M> {
             out: vec![],
             suppressed: 0,
             flags_module: 0,
+            player_animation: None,
         }
     }
 
@@ -123,10 +125,12 @@ impl<M: Mem> Sampler<M> {
         self.put(t, "state", state, Rate::Every);
         let Some((world, player, modules, flags)) = found else {
             self.flags_module = 0;
+            self.player_animation = None;
             self.items.clear();
             return false;
         };
         self.flags_module = flags;
+        self.player_animation = self.g.ptr(modules + 0x10);
         if !self.once {
             self.once = true;
             self.describe(t, player, modules);
@@ -146,6 +150,23 @@ impl<M: Mem> Sampler<M> {
             }
         }
         true
+    }
+
+    fn footstep_phase(&self, name: &str) -> Option<String> {
+        if !crate::movement::is_footstep_sound(name) {
+            return None;
+        }
+        let ring = self.g.animation_ring(self.player_animation?)?;
+        let next = ring.next();
+        if !(0..AnimationRing::LEN).contains(&next) {
+            return None;
+        }
+        let entries: Vec<_> = (1..=AnimationRing::LEN)
+            .map(|back| ring.entry((next - back).rem_euclid(AnimationRing::LEN)))
+            .filter(|(id, t)| *id > 0 && t.is_finite() && *t >= 0.0)
+            .map(|(id, t)| format!("{id}@{t:.4}"))
+            .collect();
+        Some(entries.join(","))
     }
 
     fn locate(&self) -> (String, Option<(u64, u64, u64, u64)>) {
@@ -495,7 +516,13 @@ fn sample(mut s: Sampler<ThisProcess>, mut w: impl Write, rx: Receiver<Event>, t
                 }
                 None => String::new(),
             };
-            text += &format!("{:.2}\tEVENT\t{}\t\t{hit}\n", crate::ms(e.t - t0), crate::txt(&e.name));
+            let event_ms = crate::ms(e.t - t0);
+            let name = crate::txt(&e.name);
+            text += &format!("{event_ms:.2}\tEVENT\t{name}\t\t{hit}\n");
+            let sampled = crate::qpc();
+            if let Some(phase) = s.footstep_phase(&name) {
+                text += &format!("{event_ms:.2}\tSTEP_PHASE\t{name}\t{:.2}\t{phase}\n", crate::ms(sampled - e.t));
+            }
         }
         if last_stats.elapsed().as_secs() >= 10 {
             text += &format!(
@@ -649,6 +676,8 @@ mod tests {
         e(1, 202000, 0.033);
         f.i(ANIM + 0xe8, 2);
         assert_eq!(get(&lines(&mut s, 33.0), "P.anim"), None, "the same clip going on");
+        assert_eq!(s.footstep_phase("c000002030").as_deref(), Some("202000@0.0330,202000@0.0160"));
+        assert!(s.footstep_phase("c000002113").is_none());
         e(2, 202000, 0.0);
         f.i(ANIM + 0xe8, 3);
         assert_eq!(get(&lines(&mut s, 50.0), "P.anim"), Some("202000 at 0.000"), "restarted");

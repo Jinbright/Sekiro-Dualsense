@@ -367,6 +367,8 @@ impl ShurikenCues {
 
 const ALT_LANDING: &str = "movement.land.alternate";
 const DUPLICATE_LANDING: &str = "movement.land.duplicate";
+const FALL_LANDING: &str = "movement.land.fall";
+const CONTACT_LANDING: &str = "movement.land.contact";
 
 #[derive(Default)]
 struct EventButtons {
@@ -377,17 +379,51 @@ struct EventButtons {
 
 #[derive(Default)]
 struct JumpCues {
+    physics_contact: bool,
     last_press: Option<i64>,
     airborne: Option<(f64, bool)>,
     alternate_landing: Option<f64>,
+    landing_sound: Option<f64>,
 }
 
 impl JumpCues {
+    fn observe_state(&mut self, state: &str) {
+        self.physics_contact = Link::number_in(state, "landing=") == Some(1);
+        if self.physics_contact {
+            self.airborne = None;
+        }
+    }
+
+    fn blocks_landing_sound(&self, effect: &Effect, name: &str) -> bool {
+        self.physics_contact && effect.label == "落地" && name.starts_with("c0000130")
+    }
+
     fn route(&mut self, name: &str, at: f64, buttons: &EventButtons) -> Option<&'static str> {
+        let recent = |landing: Option<f64>| landing.is_some_and(|land| (0.0..=250.0).contains(&(at - land)));
+        if name == CONTACT_LANDING {
+            let alternate = self.alternate_landing.take();
+            let sound = self.landing_sound.take();
+            return Some(if recent(alternate) || recent(sound) { DUPLICATE_LANDING } else { ALT_LANDING });
+        }
+        // Older DLLs have no contact signal. Only those sessions infer landing from sound.
+        if self.physics_contact {
+            return None;
+        }
+        if name == FALL_LANDING {
+            self.airborne = None;
+            if recent(self.alternate_landing) || recent(self.landing_sound) {
+                return Some(DUPLICATE_LANDING);
+            }
+            self.alternate_landing = Some(at);
+            return Some(ALT_LANDING);
+        }
         if name.starts_with("c0000130") {
             self.airborne = None;
-            return self.alternate_landing.filter(|land| (0.0..=250.0).contains(&(at - land)))
-                .map(|_| DUPLICATE_LANDING);
+            if recent(self.alternate_landing) {
+                return Some(DUPLICATE_LANDING);
+            }
+            self.landing_sound = Some(at);
+            return None;
         }
         if let Some((press, sprinting)) = buttons.jump.filter(|(press, _)| self.last_press != Some(*press)) {
             self.last_press = Some(press);
@@ -397,12 +433,12 @@ impl JumpCues {
         }
         let (started, sprinting) = self.airborne?;
         let elapsed = at - started;
-        if elapsed > 1200.0 {
+        if elapsed > 1300.0 {
             self.airborne = None;
             return None;
         }
         // The standing contact cue can also accompany an item animation. Require a takeoff.
-        let standing_land = name.starts_with("c0000030") && (600.0..=1100.0).contains(&elapsed);
+        let standing_land = name.starts_with("c0000030") && (600.0..=1300.0).contains(&elapsed);
         let sprint_land = sprinting && name == "c000006502" && !buttons.dodge && (650.0..=1200.0).contains(&elapsed);
         if standing_land || sprint_land {
             self.airborne = None;
@@ -1211,6 +1247,7 @@ impl Engine {
         let (cur_prio, cur_end) = self.playing;
         let hit = self.cfg.effects.iter().position(|e| {
             (e.pattern == 0 || e.priority >= cur_prio || now >= cur_end)
+                && !self.sound_cues.jump.blocks_landing_sound(e, name)
                 && self.rules.matches_event(e, name, at, ms)
                 && self.rules.blocked(e, at, ms, true, late_rip).is_none()
         });
@@ -1386,6 +1423,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                     e.last_packet = now;
                 }
                 if e.link.text.starts_with("play ") {
+                    e.sound_cues.jump.observe_state(&e.link.text);
                     if e.rules.observe_emblems(e.link.number("emblems="), ms(now)) {
                         e.on_event("combat.ninjutsu.check", now);
                     }
@@ -1426,7 +1464,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                         | "prosthetic.divine.charge" | "prosthetic.divine.cast" | "prosthetic.whistle.cast"
                         | "prosthetic.whistle.mountain.tap_start" | "prosthetic.whistle.malcontent.tap_start"
                         | "prosthetic.whistle.mountain.echo_armed" | "prosthetic.whistle.malcontent.echo_armed"
-                        | "prosthetic.upgrade.activate" | "item.cancel"
+                        | "prosthetic.upgrade.activate" | "item.cancel" | FALL_LANDING | CONTACT_LANDING
                     )) && (0.0..=250.0).contains(&age) {
                         let label = e.on_event(name, now).unwrap_or_default();
                         writeln!(f, "{now}\tA\t{name}\t{age:.2}\t{label}").ok();
@@ -1657,6 +1695,9 @@ fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result
         }
         let mut fields = line.split('\t');
         let (Some(at), Some(kind), Some(mut raw)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        if kind == "START" && line.ends_with(" routed=movement.step.takeoff") {
+            raw = "movement.step.takeoff";
+        }
         if kind == "M" {
             let was_playing = std::mem::replace(&mut in_play, raw.starts_with("play "));
             kunai_equipped = in_play && Link::number_in(raw, "tool=") == Some(PHANTOM_KUNAI);
@@ -1672,6 +1713,7 @@ fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result
                 }
                 continue;
             }
+            sound_cues.jump.observe_state(raw);
             let Some(ticks) = qpc_header.and_then(|(_, start)| at.parse::<i64>().ok().map(|at| at.saturating_sub(start))) else { continue };
             if !rules.observe_emblems(Link::number_in(raw, "emblems="), to_ms(ticks)) {
                 continue;
@@ -1731,6 +1773,7 @@ fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result
         let blocked = |effect: &Effect| rules.blocked(effect, at, to_ms, rules.buttons.observed, late_rip);
         let selected = cfg.effects.iter().find(|e| {
             !matches!(name, quickitems::GENERIC_BLOCKED | quickitems::RELEASE_IGNORED | DUPLICATE_LANDING)
+                && !sound_cues.jump.blocks_landing_sound(e, name)
                 && rules.matches_event(e, name, at, to_ms) && blocked(e).is_none()
         });
         let recorded = fields.nth(1); // Optional label written by the live companion after the age column.
@@ -2044,6 +2087,82 @@ mod tests {
         super::replay_log(log, &cfg, &mut out).unwrap();
         let output = String::from_utf8(out).unwrap();
         assert_eq!(output.lines().collect::<Vec<_>>(), ["1.2\t落地", "1.8\t落地"]);
+    }
+
+    #[test]
+    fn replay_skips_takeoff_sounds_and_keeps_the_first_step_after_landing() {
+        let session = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1100\tS\tmovement.step.takeoff\n",
+            "1200\tS\tmovement.step.takeoff\n",
+            "2050\tS\tc000013030\n",
+            "2260\tS\tc000002030\n",
+        );
+        let game_log = concat!(
+            "100\tSTART\tc000002030\t\t\t\t\t\t\tres=0 tid=1 ev=1 routed=movement.step.takeoff\n",
+            "200\tSTART\tc000002030\t\t\t\t\t\t\tres=0 tid=1 ev=1 routed=movement.step.takeoff\n",
+            "1050\tSTART\tc000013030\n",
+            "1260\tSTART\tc000002030\n",
+        );
+        for log in [session, game_log] {
+            let output = replay_text(log);
+            let effects: Vec<_> = output.lines().filter(|line| !line.starts_with('#')).collect();
+            assert_eq!(effects, ["1.1\t落地", "1.3\t脚步"]);
+        }
+    }
+
+    #[test]
+    fn replay_uses_passive_landings_with_or_without_sound_and_never_twice() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1400\tA\tmovement.land.fall\n", // silent drop
+            "2200\tA\tmovement.land.fall\n",
+            "2310\tS\tc000013030\n", // the same impact after its memory event
+            "3000\tS\tc000013030\n",
+            "3040\tA\tmovement.land.fall\n", // the same impact before its memory event
+            "3400\tS\tc000003030\n", // a shared cue with neither a jump nor a memory event
+        );
+        let mut cfg = super::Config::parse(crate::config::DEFAULT);
+        cfg.effects.iter_mut().find(|effect| effect.label == "落地").unwrap().min_gap_ms = 0.0;
+        let mut out = Vec::new();
+        super::replay_log(log, &cfg, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().collect::<Vec<_>>(), ["0.4\t落地", "1.2\t落地", "2.0\t落地"]);
+    }
+
+    #[test]
+    fn replay_keeps_the_contact_sound_at_the_end_of_a_longer_jump() {
+        let output = replay_text(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1400\tBTN\t000028\n",
+            "1500\tBTN\t000008\n",
+            "1630\tS\tc000006502\n",
+            "2882\tS\tc000003030\n",
+            "3200\tS\tc000003030\n",
+        ));
+        assert_eq!(output.lines().collect::<Vec<_>>(), ["0.6\t跳跃", "1.9\t落地"]);
+    }
+
+    #[test]
+    fn replay_uses_physics_as_the_only_landing_source_when_advertised() {
+        let output = replay_text(concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1100\tM\tplay L2=No R2=No landing=1\n",
+            "1200\tBTN\t000028\n",
+            "1300\tBTN\t000008\n",
+            "1430\tS\tc000006502\n",
+            "2290\tS\tc000003030\n", // a sound that the legacy window would have accepted
+            "4850\tS\tc000013030\n",
+            "4960\tA\tmovement.land.contact\n",
+            "5490\tA\tmovement.land.contact\n", // separate drop without a jump button or sound
+            "5560\tS\tc000013030\n",
+            "5700\tM\tidle L2=No R2=No\n",
+            "6000\tM\tplay L2=No R2=No\n", // older DLL still has the sound fallback
+            "6300\tS\tc000013030\n",
+        ));
+        assert_eq!(output.lines().collect::<Vec<_>>(), ["0.4\t跳跃", "4.0\t落地", "4.5\t落地", "5.3\t落地"]);
     }
 
     #[test]

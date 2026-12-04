@@ -59,6 +59,8 @@ cargo build --locked --release -p logger --features memlog
 
 临时使用诊断 DLL 后，游戏目录每次启动会生成一份 `sekiro_mem_<时间>.tsv`。用日志头的 QPC 起点与 `session.tsv` 对齐。诊断 DLL、实机日志、录音和个人配置应留在本地。
 
+脚步采样的 `STEP_PHASE` 行记录脚步音效发生时间、采样相对音效的延迟（毫秒）和动画环快照（从新到旧，`动画编号@进度秒数`）。用侧后方录像核对哪只脚实际落地，再给相位贴左右标签。
+
 `probe replay` 以程序旁的 `companion.cfg` 重新匹配日志。对 `session.tsv`，它按记录顺序读取 `BTN`，
 用十字键上的按下沿判定 `needs_button = up`。默认通用规则的按键窗口为 600 ms。
 `item` 行把相邻的按键、道具起手和对应音效放在一起，分别列出通用规则（`generic`）和专用规则（`specific`）的结果与时间。

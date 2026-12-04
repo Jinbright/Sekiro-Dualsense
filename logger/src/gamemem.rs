@@ -7,8 +7,10 @@
 //! Nothing is ever written, no game code is patched and no game function is called.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const EXE_SHA256: &str = "637aca527538c0ec6e1f136c8ed66046e95dfbdbb1f51926e134d9916398b856";
+static EXE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
 // Globals (RVA of a pointer).
 pub const WORLD_CHR_MAN: u64 = 0x3d7a1e0;
@@ -49,6 +51,16 @@ pub fn exe_base() -> u64 {
 /// SHA-256 of the running executable's file, as text.
 pub fn exe_hash() -> std::io::Result<String> {
     crate::sha256::hex(std::fs::File::open(std::env::current_exe()?)?)
+}
+
+pub fn verify_exe() -> bool {
+    let supported = exe_hash().is_ok_and(|hash| hash == EXE_SHA256);
+    EXE_VERIFIED.store(supported, Ordering::Relaxed);
+    supported
+}
+
+pub fn exe_verified() -> bool {
+    EXE_VERIFIED.load(Ordering::Relaxed)
 }
 
 pub fn arr<const N: usize>(b: &[u8], o: usize) -> [u8; N] {
@@ -95,6 +107,11 @@ impl AnimationRing {
     pub fn entry(&self, index: i32) -> (i32, f32) {
         let offset = index as usize * 0x14;
         (i32_at(&self.0, offset), f32::from_le_bytes(arr(&self.0, offset + 8)))
+    }
+
+    pub fn newest(&self) -> Option<(i32, f32)> {
+        let next = self.next();
+        (0..Self::LEN).contains(&next).then(|| self.entry((next - 1).rem_euclid(Self::LEN)))
     }
 
     pub fn recently_started(&self, clip: i32) -> Option<bool> {
