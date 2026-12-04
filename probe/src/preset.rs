@@ -4,14 +4,14 @@
 //! delay, master strength). A preset file has the same format as companion.cfg.
 
 use crate::cfgfile::{Change, Doc};
-use crate::config::DEFAULT;
+use crate::config::{DEFAULT, RETIRED_FLAME_HIT};
 
 const EFFECT_KEYS: &[&str] = &["enabled", "strength", "pattern"];
 const TRIGGER_KEYS: &[&str] = &["enabled", "when", "mode", "start", "end", "strength", "kick_mode", "kick_strength", "kick_freq", "kick_ms", "firecracker_strength", "umbrella_strength", "axe_strength", "divine_strength", "whistle_strength"];
 
 fn keys(section: &str) -> &'static [&'static str] {
-    if section.starts_with("effect:") {
-        EFFECT_KEYS
+    if let Some(label) = section.strip_prefix("effect:") {
+        if label == RETIRED_FLAME_HIT { &[] } else { EFFECT_KEYS }
     } else if section.starts_with("trigger:") {
         TRIGGER_KEYS
     } else {

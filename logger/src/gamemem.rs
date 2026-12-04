@@ -132,6 +132,12 @@ impl<M: Mem> Game<M> {
         self.bytes(module + 0x20).map(AnimationRing)
     }
 
+    pub fn throw_kind(&self, modules: u64) -> Option<u16> {
+        let module = self.ptr(modules + 0x88)?;
+        let entry = self.ptr(module + 0x10)?;
+        self.u16(entry + 0x18)
+    }
+
     pub fn bytes<const N: usize>(&self, a: u64) -> Option<[u8; N]> {
         if !(0x10000..0x7fff_ffff_0000).contains(&a) {
             return None;

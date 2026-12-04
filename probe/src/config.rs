@@ -161,6 +161,7 @@ pub const DEFAULT: &str = include_str!("default.cfg");
 /// Wolf himself was hit (flesh). Checked against the memory log: 22 of 22 with a hit on him.
 pub const PLAYER_HIT: &str = "s000220101";
 const QUIET_MS: f64 = 1200.0;
+pub(crate) const RETIRED_FLAME_HIT: &str = "吹火筒·命中";
 
 /// Default `[effect:...]` / `[trigger:...]` sections, with the comment lines above them, that the
 /// file does not have yet. Everything the user already has is left alone.
@@ -401,7 +402,8 @@ impl Config {
                 }
             }
         }
-        // A broken edit must never leave the player with no effects at all.
+        // Ignore the retired stock effect in older settings without rewriting the file.
+        effects.retain(|effect| effect.label != RETIRED_FLAME_HIT);
         for e in &mut effects {
             // The game's own vibration (when Wolf is hit) goes through another mode of the
             // controller, and every effect we play switches it back to ours, cutting the hit short.
@@ -414,6 +416,7 @@ impl Config {
                 e.quiet_ms = QUIET_MS;
             }
         }
+        // A broken edit must never leave the player with no effects at all.
         if !effects.is_empty() {
             self.effects = effects;
             self.triggers = triggers;

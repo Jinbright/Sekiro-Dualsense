@@ -16,6 +16,7 @@
 *.tsv
 *.qpc.tsv
 *.out
+crash.log
 
 # User-tuned settings (the defaults live in probe/src/default.cfg)
 companion.cfg

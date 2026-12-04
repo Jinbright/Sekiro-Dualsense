@@ -6,6 +6,7 @@
 //! What each event does is data (companion.cfg), see config.rs.
 
 use crate::config::{Config, Effect, SampleMode, Trigger, PATTERNS};
+use crate::playtrace::PlaybackTrace;
 use crate::quickitems::{self, QuickItemCues};
 use crate::trigctl::{Ready, Side, TriggerCtl};
 use crate::{audio, hid, ms, qpc, qpf, trigger};
@@ -109,6 +110,7 @@ impl Handle {
 
 struct Engine {
     stream: Option<audio::Stream>,
+    trace: Option<PlaybackTrace>,
     pad: Option<hid::Pad>,
     console: bool,
     recent: VecDeque<(u64, i64, String)>,
@@ -122,8 +124,7 @@ struct Engine {
     next_sample: usize,
     rng: u64,
     rules: RuleHistory,
-    /// The haptic now playing: its priority and when it ends (a lower priority must not cut it).
-    playing: (i32, i64),
+    playing: Playing,
     foot_left: bool,
     /// Adaptive triggers: base effects are only applied while the game is sending events.
     trig: Arc<TriggerCtl>,
@@ -133,6 +134,65 @@ struct Engine {
     r2_profile: Option<i32>,
     sound_cues: SoundCues,
     raven_travel: Option<RavenTravel>,
+}
+
+#[derive(Default)]
+struct Playing {
+    pattern: u32,
+    priority: i32,
+    started_at: i64,
+    ends_at: i64,
+}
+
+impl Playing {
+    fn blocks(&self, pattern: u32, priority: i32, now: i64) -> bool {
+        if pattern == 0 || priority >= self.priority || now >= self.ends_at {
+            return false;
+        }
+        // After 200 ms the unscaled landing envelope is below 3.4% of full scale.
+        // Allow a real footstep at its own time rather than losing it to that quiet tail.
+        !(self.pattern == audio::P_LAND && matches!(pattern, audio::P_STEP | audio::P_STEP_L | audio::P_STEP_R)
+            && ms(now - self.started_at) >= 200.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FootstepSide {
+    Legacy,
+    Left,
+    Right,
+    Unknown,
+}
+
+impl FootstepSide {
+    fn from_packet(value: Option<&str>) -> Self {
+        match value {
+            Some("L") => Self::Left,
+            Some("R") => Self::Right,
+            Some("?") => Self::Unknown,
+            _ => Self::Legacy,
+        }
+    }
+
+    fn annotation(self) -> &'static str {
+        match self {
+            Self::Left => "\tfoot=L",
+            Self::Right => "\tfoot=R",
+            Self::Unknown => "\tfoot=?",
+            Self::Legacy => "",
+        }
+    }
+
+    fn pattern(self, previous_left: &mut bool) -> u32 {
+        let left = match self {
+            Self::Left => true,
+            Self::Right => false,
+            Self::Unknown => return audio::P_STEP,
+            Self::Legacy => !*previous_left,
+        };
+        *previous_left = left;
+        if left { audio::P_STEP_L } else { audio::P_STEP_R }
+    }
 }
 
 struct RavenTravel {
@@ -798,6 +858,7 @@ struct RuleHistory {
     buttons: ButtonHistory,
     generic_item_feedback: Option<i64>,
     deathblow: LongDeathblow,
+    deathblow_action: DeathblowAction,
     puppeteer_at: Option<f64>,
     sword_swing_at: Option<f64>,
     contact: PlayerContact,
@@ -840,10 +901,99 @@ impl PlayerContact {
 }
 
 const DEATHBLOW_START: &str = "c999999991";
+const DEATHBLOW_STAB: &str = "s000229500";
 const DEATHBLOW_RIP: &str = "s000220500";
+const DEATHBLOW_END: &str = "s000300051";
 const NORMAL_DEATHBLOW_MS: f64 = 2600.0;
 // Bystander contacts continued through 64.7 seconds in the latest playtest.
 const PUPPETEER_CONTACT_WINDOW_MS: f64 = 75_000.0;
+
+const BACKSTAB_CLIP: i32 = 200510200;
+const PLUNGE_CLIP: i32 = 200510310;
+const DEATHBLOW_DUPLICATE: &str = "combat.deathblow.duplicate";
+
+#[derive(Default, PartialEq, PartialOrd)]
+enum DeathblowPhase {
+    #[default]
+    Started,
+    Cutting,
+    Stabbed,
+    Blade,
+    Withdrawn,
+}
+
+#[derive(Default)]
+struct DeathblowAction {
+    clip: i32,
+    phase: DeathblowPhase,
+    finished: bool,
+    follow_up: bool,
+    confirmed: bool,
+    ninjutsu_tracking: bool,
+}
+
+impl DeathblowAction {
+    fn observe(&mut self, clip: i32) -> bool {
+        if self.clip == clip {
+            return false;
+        }
+        let ended = self.clip != 0 && clip == 0;
+        *self = Self { clip, ..Self::default() };
+        ended
+    }
+
+    fn route<'a>(&mut self, name: &'a str) -> Option<&'a str> {
+        use DeathblowPhase::*;
+        self.confirmed = false;
+        if self.ninjutsu_tracking && self.clip == 200510220 && name == "c000004181" && !self.finished {
+            self.finished = true;
+            return Some("combat.puppeteer");
+        }
+        if self.follow_up || !matches!(self.clip, 200510000 | BACKSTAB_CLIP | PLUNGE_CLIP | 200512500) {
+            return None;
+        }
+        let plunge = self.clip == PLUNGE_CLIP;
+        let routed = match name {
+            "c999999990" => {
+                self.follow_up = true;
+                return None;
+            }
+            "c000004310" if plunge && self.phase == Started => {
+                self.phase = Cutting;
+                name
+            }
+            DEATHBLOW_STAB | DEATHBLOW_RIP if plunge && self.phase == Cutting => {
+                self.phase = Stabbed;
+                "combat.plunge.impact"
+            }
+            DEATHBLOW_STAB if !plunge && self.phase == Started => {
+                self.phase = Stabbed;
+                DEATHBLOW_STAB
+            }
+            "c000004172" if self.phase == Stabbed && self.clip == BACKSTAB_CLIP => {
+                self.phase = Withdrawn;
+                DEATHBLOW_RIP
+            }
+            "c000004172" if self.phase == Stabbed && plunge => {
+                self.phase = Blade;
+                name
+            }
+            DEATHBLOW_RIP if self.phase == Blade || (!plunge && self.phase == Stabbed) => {
+                self.phase = Withdrawn;
+                DEATHBLOW_RIP
+            }
+            DEATHBLOW_END if self.phase >= Stabbed && !self.finished => {
+                self.finished = true;
+                DEATHBLOW_END
+            }
+            DEATHBLOW_STAB | DEATHBLOW_RIP | DEATHBLOW_END => DEATHBLOW_DUPLICATE,
+            "c000004172" => name,
+            _ => return None,
+        };
+        self.confirmed = matches!(routed, DEATHBLOW_STAB | DEATHBLOW_RIP | DEATHBLOW_END);
+        Some(routed)
+    }
+}
 
 // Some long animations play the same blade-out sound twice, each with its own
 // preceding blade motion. Other actions also use that sound by itself.
@@ -947,12 +1097,31 @@ impl LongDeathblow {
 impl RuleHistory {
     fn leave_world(&mut self) {
         self.deathblow = LongDeathblow::default();
+        self.deathblow_action = DeathblowAction::default();
         self.puppeteer_at = None;
         self.sword_swing_at = None;
         self.contact = PlayerContact::default();
         self.emblems = None;
         self.heard.remove(DEATHBLOW_START);
         self.generic_item_feedback = None;
+    }
+
+    fn observe_combat_state(&mut self, state: &str, at: f64) -> Option<&'static str> {
+        let clip = Link::number_in(state, "db=").unwrap_or(0);
+        let changed = self.deathblow_action.clip != clip;
+        if self.deathblow_action.observe(clip) {
+            self.deathblow = LongDeathblow::default();
+            self.heard.remove(DEATHBLOW_START);
+        }
+        self.deathblow_action.ninjutsu_tracking = Link::number_in(state, "db_ninjutsu=") == Some(1);
+        if !self.deathblow_action.ninjutsu_tracking {
+            return self.observe_emblems(Link::number_in(state, "emblems="), at).then_some("combat.ninjutsu.check");
+        }
+        match (changed, clip) {
+            (true, 200510210) => Some("combat.bloodsmoke"),
+            (true, 200510230) => Some("combat.bestowal"),
+            _ => None,
+        }
     }
 
     fn observe_emblems(&mut self, current: Option<i32>, at: f64) -> bool {
@@ -968,7 +1137,16 @@ impl RuleHistory {
 
     fn combat_event<'a>(&mut self, name: &'a str, at: i64, to_ms: impl Fn(i64) -> f64) -> (&'a str, bool) {
         let now = to_ms(at);
-        let (name, late_rip) = self.deathblow.route(name, now);
+        let scoped = self.deathblow_action.route(name);
+        let (legacy, late_rip) = self.deathblow.route(name, now);
+        let legacy = if self.deathblow_action.ninjutsu_tracking
+            && matches!(legacy, "combat.bloodsmoke" | "combat.bestowal" | "combat.puppeteer")
+        {
+            name
+        } else {
+            legacy
+        };
+        let (name, late_rip) = scoped.map_or((legacy, late_rip), |routed| (routed, false));
         if name == "combat.puppeteer" {
             self.puppeteer_at = Some(now);
         }
@@ -1045,7 +1223,9 @@ impl RuleHistory {
         if !effect.after.is_empty() {
             let recent = self.heard.get(&effect.after).is_some_and(|at| to_ms(now - at) <= effect.after_ms);
             // Preserve the old rip slider, presets and explicit custom timing windows.
-            let extended = late_rip && effect.label == "忍杀·拔刀" && effect.after == DEATHBLOW_START && effect.after_ms == NORMAL_DEATHBLOW_MS;
+            let default_deathblow = effect.after == DEATHBLOW_START && effect.after_ms == NORMAL_DEATHBLOW_MS;
+            let extended = default_deathblow && ((late_rip && effect.label == "忍杀·拔刀")
+                || (self.deathblow_action.confirmed && matches!(effect.label.as_str(), "忍杀·刺入" | "忍杀·拔刀" | "忍杀·终结")));
             if !recent && !extended {
                 return Some("missing-prerequisite");
             }
@@ -1080,7 +1260,7 @@ impl Engine {
         }
         if !self.stream.as_ref().is_some_and(|s| s.alive()) {
             self.stream = None;
-            match audio::Stream::open(audio::Mode::SharedRawLow) {
+            match audio::Stream::open_traced(audio::Mode::SharedRawLow, self.trace.as_ref().map(PlaybackTrace::audio)) {
                 Ok(x) => self.stream = Some(x),
                 Err(e) => s = Err(e),
             }
@@ -1157,13 +1337,16 @@ impl Engine {
         k
     }
 
-    fn fire(&mut self, i: usize, at: i64) {
+    fn fire(&mut self, i: usize, at: i64, trace_id: u32, foot: FootstepSide) {
         let e = self.cfg.effects[i].clone();
         self.rules.record_fire(&e, at);
         if self.console {
             println!("  {}", e.label);
         }
         if e.pattern == 0 {
+            if let Some(trace) = &mut self.trace {
+                trace.dispatch(trace_id, "log-only", e.pattern);
+            }
             return;
         }
         self.fired_count += 1;
@@ -1172,9 +1355,12 @@ impl Engine {
             self.recent.pop_front();
         }
         if e.strength <= 0.0 {
+            if let Some(trace) = &mut self.trace {
+                trace.dispatch(trace_id, "zero-gain", e.pattern);
+            }
             return;
         }
-        self.play(e.pattern, e.strength, e.alternate, e.priority);
+        self.play(e.pattern, e.strength, e.alternate, e.priority, trace_id, foot);
         // Without a recording there is no speaker sound: the synthesised clang is only a test tone.
         if e.speaker && self.cfg.speaker {
             self.play_speaker(self.cfg.speaker_delay_ms);
@@ -1190,26 +1376,34 @@ impl Engine {
         }
     }
 
-    fn play(&mut self, pattern: u32, strength: f32, alternate: bool, priority: i32) {
+    fn play(&mut self, pattern: u32, strength: f32, alternate: bool, priority: i32, trace_id: u32, foot: FootstepSide) {
         let gain = strength * self.cfg.master as f32;
         if gain <= 0.0 {
+            if let Some(trace) = &mut self.trace {
+                trace.dispatch(trace_id, "zero-gain", pattern);
+            }
             return;
         }
         // Queue the audio first: the pulse only reaches the actuators ~100 ms later, so there
         // is time to take the pad out of rumble mode afterwards. Rumble mode mutes audio haptics.
-        let mut pat = pattern;
-        if alternate && pat == audio::P_STEP {
-            self.foot_left = !self.foot_left;
-            pat = if self.foot_left { audio::P_STEP_L } else { audio::P_STEP_R };
+        let pat = if alternate && pattern == audio::P_STEP { foot.pattern(&mut self.foot_left) } else { pattern };
+        if let Some(trace) = &mut self.trace {
+            trace.dispatch(trace_id, if self.stream.is_some() { "dispatched" } else { "no-stream" }, pat);
         }
         if let Some(s) = &self.stream {
-            s.trigger_gain(pat, gain);
+            s.trigger_traced_gain(pat, gain, trace_id);
         }
         if pat != audio::P_DIVINE_GUST {
-            self.playing = (priority, qpc() + (audio::duration_ms(pat) / 1000.0 * qpf()) as i64);
+            let started_at = qpc();
+            self.playing = Playing {
+                pattern: pat,
+                priority,
+                started_at,
+                ends_at: started_at + (audio::duration_ms(pat) / 1000.0 * qpf()) as i64,
+            };
         }
         if matches!(pattern, audio::P_PUPPETEER | audio::P_BLOODSMOKE | audio::P_BESTOWAL) {
-            self.hold_until = self.playing.1;
+            self.hold_until = self.playing.ends_at;
         } else if (audio::P_DB_STAB..=audio::P_DB_END).contains(&pattern) {
             self.hold_until = qpc() + (0.7 * qpf()) as i64;
         }
@@ -1220,16 +1414,19 @@ impl Engine {
     }
 
     /// Returns the label of the effect that fired, if any.
-    fn on_event(&mut self, name: &str, at: i64) -> Option<String> {
+    fn on_event(&mut self, raw: &str, at: i64, source_at: i64, foot: FootstepSide) -> Option<String> {
         let now = qpc();
-        let buttons = self.rules.buttons.for_event(name, at, ms);
+        let buttons = self.rules.buttons.for_event(raw, at, ms);
         let kunai_equipped = self.link.active_tool(now) == Some(PHANTOM_KUNAI);
         let at_ms = ms(at);
-        let routed = self.sound_cues.route_event(name, at_ms, buttons, kunai_equipped);
+        let routed = self.sound_cues.route_event(raw, at_ms, buttons, kunai_equipped);
         if matches!(routed, quickitems::GENERIC_BLOCKED | quickitems::RELEASE_IGNORED | DUPLICATE_LANDING) {
+            if let Some(trace) = &mut self.trace {
+                trace.event(source_at, at, raw, routed, "", "route-suppressed");
+            }
             return None;
         }
-        if name == "s000303020" && routed == "prosthetic.mist_raven" {
+        if raw == "s000303020" && routed == "prosthetic.mist_raven" {
             self.raven_travel = Some(RavenTravel {
                 blink_at: now,
                 directed: self.pad.as_ref().is_some_and(hid::Pad::left_stick_active),
@@ -1241,15 +1438,33 @@ impl Engine {
             if let Some(travel) = &mut self.raven_travel {
                 travel.fire_pending = true;
             }
+            if let Some(trace) = &mut self.trace {
+                trace.event(source_at, at, raw, routed, "", "deferred");
+            }
             return None;
         }
         let (name, late_rip) = self.rules.combat_event(routed, at, ms);
-        let (cur_prio, cur_end) = self.playing;
+        let mut rejected = None;
         let hit = self.cfg.effects.iter().position(|e| {
-            (e.pattern == 0 || e.priority >= cur_prio || now >= cur_end)
-                && !self.sound_cues.jump.blocks_landing_sound(e, name)
-                && self.rules.matches_event(e, name, at, ms)
-                && self.rules.blocked(e, at, ms, true, late_rip).is_none()
+            if !self.rules.matches_event(e, name, at, ms) {
+                return false;
+            }
+            let blocked = if self.sound_cues.jump.blocks_landing_sound(e, name) {
+                Some("landing-sound-suppressed")
+            } else if self.playing.blocks(e.pattern, e.priority, now) {
+                Some("priority")
+            } else {
+                self.rules.blocked(e, at, ms, true, late_rip)
+            };
+            if let Some(reason) = blocked {
+                rejected.get_or_insert((e.label.as_str(), reason));
+            }
+            blocked.is_none()
+        });
+        let trace_id = self.trace.as_mut().map_or(0, |trace| {
+            let (effect, decision) = hit.map(|i| (self.cfg.effects[i].label.as_str(), "selected"))
+                .or(rejected).unwrap_or(("", "no-rule"));
+            trace.event(source_at, at, raw, name, effect, decision)
         });
         if self.cfg.effects.iter().any(|e| e.after == name || e.quiet_after == name) || self.cfg.triggers.iter().any(|t| t.after == name) {
             self.rules.heard.insert(name.to_string(), at);
@@ -1260,7 +1475,7 @@ impl Engine {
             }
         }
         let i = hit?;
-        self.fire(i, at);
+        self.fire(i, at, trace_id, foot);
         Some(self.cfg.effects[i].label.clone())
     }
 }
@@ -1326,18 +1541,20 @@ fn listen() -> std::io::Result<Packets> {
 
 struct GameSound {
     at: i64,
+    sent: i64,
     name: String,
     age_ms: f64,
     distance: f64,
+    foot: FootstepSide,
 }
 
 impl GameSound {
     fn log(&self, out: &mut impl Write, label: &str) {
-        let _ = writeln!(out, "{}\tS\t{}\t{:.2}\t{label}\t{:.2}", self.at, self.name, self.age_ms, self.distance);
+        let _ = writeln!(out, "{}\tS\t{}\t{:.2}\t{label}\t{:.2}{}", self.at, self.name, self.age_ms, self.distance, self.foot.annotation());
     }
 
     fn apply(&self, engine: &mut Engine, out: &mut impl Write) {
-        self.log(out, &engine.on_event(&self.name, self.at).unwrap_or_default());
+        self.log(out, &engine.on_event(&self.name, self.at, self.sent, self.foot).unwrap_or_default());
     }
 }
 
@@ -1365,10 +1582,22 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
         None => Box::new(std::io::sink()),
     };
     writeln!(f, "# companion qpf={} qpc={}", qpf(), qpc()).ok();
+    let trace = if std::env::var_os("SDS_PLAYBACK_TRACE").is_some_and(|v| v == "1") {
+        let path = opts.log.as_deref().unwrap_or(std::path::Path::new("session.tsv")).with_file_name("playback.tsv");
+        match PlaybackTrace::open(&path) {
+            Ok(trace) => Some(trace),
+            Err(err) => {
+                let _ = writeln!(f, "# playback trace unavailable: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let (tx, rx) = std::sync::mpsc::channel::<(i64, u32)>();
     let trig_ctl = Arc::new(TriggerCtl::new((2.0 * qpf()) as i64)); // re-send resting effects every 2 s
-    let mut e = Engine { stream: None, pad: None, console: opts.console, recent: VecDeque::new(), fired_count: 0, buttons: tx, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, rules: RuleHistory::default(), playing: (0, 0), foot_left: false, trig: trig_ctl, last_packet: 0, link: Link::default(), r2_profile: None, sound_cues: SoundCues::default(), raven_travel: None };
+    let mut e = Engine { stream: None, trace, pad: None, console: opts.console, recent: VecDeque::new(), fired_count: 0, buttons: tx, cfg, last_neutral: 0, hold_until: 0, last_spk_route: 0, next_sample: 0, rng: qpc() as u64 | 1, rules: RuleHistory::default(), playing: Playing::default(), foot_left: false, trig: trig_ctl, last_packet: 0, link: Link::default(), r2_profile: None, sound_cues: SoundCues::default(), raven_travel: None };
     e.apply_settings();
     let (p, s) = e.connect();
     if let Err(err) = p {
@@ -1413,7 +1642,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
             let mut p = line.split('\t');
             let kind = p.next();
             if kind == Some("M") {
-                p.next();
+                let sent = p.next().and_then(|t| t.parse::<i64>().ok()).unwrap_or(now);
                 let first = e.link.text.is_empty();
                 let was_playing = e.link.text.starts_with("play ");
                 if e.link.take(p, now) {
@@ -1424,8 +1653,8 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 }
                 if e.link.text.starts_with("play ") {
                     e.sound_cues.jump.observe_state(&e.link.text);
-                    if e.rules.observe_emblems(e.link.number("emblems="), ms(now)) {
-                        e.on_event("combat.ninjutsu.check", now);
+                    if let Some(cue) = e.rules.observe_combat_state(&e.link.text, ms(now)) {
+                        e.on_event(cue, now, sent, FootstepSide::Legacy);
                     }
                 } else {
                     if was_playing {
@@ -1444,7 +1673,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 let sent = p.next().and_then(|t| t.parse::<i64>().ok());
                 if let (Some(sent), Some(name)) = (sent, p.next()) {
                     let age = ms(now - sent);
-                    if (quickitems::item_start(name).is_some() || matches!(name,
+                    if quickitems::item_start(name).is_some() || matches!(name,
                         "prosthetic.firecracker" | "prosthetic.umbrella" | "prosthetic.axe.swing"
                         | "prosthetic.axe.upgrade.windup" | "prosthetic.axe.sparking.windup" | "prosthetic.axe.lazulite.windup"
                         | "prosthetic.firecracker.cast" | "prosthetic.umbrella.open"
@@ -1465,9 +1694,13 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                         | "prosthetic.whistle.mountain.tap_start" | "prosthetic.whistle.malcontent.tap_start"
                         | "prosthetic.whistle.mountain.echo_armed" | "prosthetic.whistle.malcontent.echo_armed"
                         | "prosthetic.upgrade.activate" | "item.cancel" | FALL_LANDING | CONTACT_LANDING
-                    )) && (0.0..=250.0).contains(&age) {
-                        let label = e.on_event(name, now).unwrap_or_default();
-                        writeln!(f, "{now}\tA\t{name}\t{age:.2}\t{label}").ok();
+                    ) {
+                        if (0.0..=250.0).contains(&age) {
+                            let label = e.on_event(name, now, sent, FootstepSide::Legacy).unwrap_or_default();
+                            writeln!(f, "{now}\tA\t{name}\t{age:.2}\t{label}").ok();
+                        } else if let Some(trace) = &mut e.trace {
+                            trace.event(sent, now, name, name, "", "out-of-date");
+                        }
                     }
                 }
             } else if kind == Some("C") {
@@ -1482,9 +1715,11 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 e.last_packet = now;
                 let sound = GameSound {
                     at: now,
+                    sent,
                     name: name.into(),
                     age_ms: ms(now - sent),
                     distance: p.next().unwrap_or("0").parse().unwrap_or(0.0),
+                    foot: FootstepSide::from_packet(p.nth(1)),
                 };
                 let can_get_item_start = e.link.text.starts_with("play ") && ms(now - e.link.at) < LINK_LOST_MS;
                 if can_get_item_start && quickitems::generic_cue(name).is_some() {
@@ -1509,7 +1744,7 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 e.raven_travel = None;
             }
             if let Some(name) = action {
-                let label = e.on_event(name, now).unwrap_or_default();
+                let label = e.on_event(name, now, now, FootstepSide::Legacy).unwrap_or_default();
                 writeln!(f, "{now}\tA\t{name}\t0.00\t{label}").ok();
             }
         }
@@ -1521,7 +1756,9 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
                 }
                 Cmd::Play { pattern, strength, alternate } => {
                     writeln!(f, "{}\tPLAY\t{pattern}\t{strength:.2}", qpc()).ok();
-                    e.play(pattern, strength, alternate, 9);
+                    let now = qpc();
+                    let id = e.trace.as_mut().map_or(0, |trace| trace.event(now, now, "ui.preview", "ui.preview", "", "selected"));
+                    e.play(pattern, strength, alternate, 9, id, FootstepSide::Legacy);
                 }
                 Cmd::Speaker => e.play_speaker(0.0),
                 Cmd::TryTrigger { right } => e.trig.try_until(right, qpc() + qpf() as i64),
@@ -1599,6 +1836,9 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
         }
         if ms(qpc() - last_flush) > 500.0 {
             let _ = f.flush();
+            if let Some(trace) = &mut e.trace {
+                trace.flush();
+            }
             last_flush = qpc();
         }
     }
@@ -1614,6 +1854,10 @@ fn engine(opts: Options, cmds: Receiver<Cmd>, status: &Arc<Mutex<Status>>) -> Re
     std::thread::sleep(Duration::from_millis(40));
     if let Some(p) = &e.pad {
         let _ = p.write_triggers(Some(trigger::OFF), Some(trigger::OFF));
+    }
+    if let Some(trace) = &mut e.trace {
+        drop(e.stream.take());
+        trace.flush();
     }
     say(format!("结束，共收到 {got} 个事件"));
     Ok(())
@@ -1715,10 +1959,8 @@ fn replay_log(text: &str, cfg: &Config, out: &mut impl Write) -> std::io::Result
             }
             sound_cues.jump.observe_state(raw);
             let Some(ticks) = qpc_header.and_then(|(_, start)| at.parse::<i64>().ok().map(|at| at.saturating_sub(start))) else { continue };
-            if !rules.observe_emblems(Link::number_in(raw, "emblems="), to_ms(ticks)) {
-                continue;
-            }
-            raw = "combat.ninjutsu.check";
+            let Some(cue) = rules.observe_combat_state(raw, to_ms(ticks)) else { continue };
+            raw = cue;
         }
         let at = match (qpc_header, kind) {
             (None, "START") => at.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v * 1000.0).round() as i64),
@@ -1911,6 +2153,33 @@ mod tests {
         let output = replay_text(log);
         let casts: Vec<_> = output.lines().filter(|line| line.ends_with("·施术")).collect();
         assert_eq!(casts, ["1.1\t血烟术·施术", "5.2\t血刀术·施术"]);
+    }
+
+    #[test]
+    fn tracked_ninjutsu_uses_the_clip_and_only_fires_once_per_cast() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tM\tplay db=200510200 db_ninjutsu=1 emblems=20\n",
+            "1000\tS\tc999999991\n",
+            "2000\tM\tplay db=200510200 db_ninjutsu=1 emblems=14\n",
+            "2100\tS\tc999999990\n",
+            "2200\tM\tplay db=200510210 db_ninjutsu=1 emblems=14\n",
+            "2300\tM\tplay db=200510210 db_ninjutsu=1 emblems=15\n",
+            "4800\tM\tplay db=0 db_ninjutsu=1 emblems=15\n",
+            "5000\tM\tplay db=200510200 db_ninjutsu=1 emblems=15\n",
+            "5000\tS\tc999999991\n",
+            "6200\tM\tplay db=200510230 db_ninjutsu=1 emblems=15\n",
+            "6210\tS\tc999999990\n",
+            "6250\tM\tplay db=200510230 db_ninjutsu=1 emblems=8\n",
+            "9000\tM\tplay db=0 db_ninjutsu=1 emblems=8\n",
+            "9100\tS\tc000004181\n",
+            "10000\tM\tplay db=200510220 db_ninjutsu=1 emblems=8\n",
+            "10800\tS\tc000004181\n",
+            "10900\tS\tc000004181\n",
+        );
+        let output = replay_text(log);
+        let casts: Vec<_> = output.lines().filter(|line| line.ends_with("·施术")).collect();
+        assert_eq!(casts, ["1.2\t血烟术·施术", "5.2\t血刀术·施术", "9.8\t傀儡术·施术"]);
     }
 
     #[test]
@@ -2109,6 +2378,106 @@ mod tests {
             let effects: Vec<_> = output.lines().filter(|line| !line.starts_with('#')).collect();
             assert_eq!(effects, ["1.1\t落地", "1.3\t脚步"]);
         }
+    }
+
+    #[test]
+    fn confirmed_footsteps_route_to_the_same_grip_even_when_a_step_was_missed() {
+        use super::{audio, FootstepSide};
+        let mut previous_left = true;
+        for (field, pattern) in [
+            (Some("R"), audio::P_STEP_R),
+            (Some("R"), audio::P_STEP_R),
+            (Some("?"), audio::P_STEP),
+            (Some("L"), audio::P_STEP_L),
+            (None, audio::P_STEP_R),
+            (None, audio::P_STEP_L),
+        ] {
+            assert_eq!(FootstepSide::from_packet(field).pattern(&mut previous_left), pattern);
+        }
+    }
+
+    #[test]
+    fn a_footstep_can_cut_only_the_quiet_tail_of_a_landing() {
+        let ticks = |millis| (millis * crate::qpf() / 1000.0) as i64;
+        let landing = super::Playing {
+            pattern: crate::audio::P_LAND,
+            priority: 1,
+            started_at: ticks(1000.0),
+            ends_at: ticks(1241.0),
+        };
+        let step = crate::audio::P_STEP;
+        assert!(landing.blocks(step, 0, ticks(1199.0)));
+        assert!(!landing.blocks(step, 0, ticks(1201.0)));
+        for first_step in [1235.24, 1239.31, 1240.93, 1237.06] {
+            assert!(!landing.blocks(step, 0, ticks(first_step)));
+        }
+        assert!(landing.blocks(crate::audio::P_TAP1, 0, ticks(1239.0)));
+        let hit = super::Playing { pattern: crate::audio::P_HIT, ..landing };
+        assert!(hit.blocks(step, 0, ticks(1239.0)));
+        assert!(!hit.blocks(step, 0, ticks(1242.0)));
+    }
+
+    #[test]
+    fn old_flame_hit_settings_do_not_add_a_second_pulse() {
+        let legacy_cfg = format!("{}\n[effect:吹火筒·命中]\nevent = s000007900, s000003013\nafter = prosthetic.flame_vent\npattern = flame_hit\nenabled = yes\n", crate::config::DEFAULT);
+        let cfg = super::Config::parse(&legacy_cfg);
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1500\tA\tprosthetic.flame_vent\n",
+            "1541\tS\ts000007900\n",
+            "1543\tS\ts000003013\n",
+            "2000\tA\tprosthetic.sacred_flame\n",
+            "2072\tS\tc999999994\n",
+            "2073\tS\tc101208100\n",
+            "2500\tA\tprosthetic.flame_vent\n",
+        );
+        let mut out = Vec::new();
+        super::replay_log(log, &cfg, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().collect::<Vec<_>>(), [
+            "0.5\t吹火筒·喷射", "1.0\t琉璃之净火·喷射", "1.5\t吹火筒·喷射",
+        ]);
+    }
+
+    #[test]
+    fn known_deathblow_phases_follow_the_action_instead_of_its_age() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1050\tM\tplay L2=No R2=No db=200510200\n",
+            "1100\tS\tc999999991\n",
+            "3100\tS\ts000229500\n",
+            "3200\tS\ts000229500\n",
+            "5300\tS\tc000004172\n",
+            "5600\tS\ts000220500\n",
+            "5900\tS\ts000300051\n",
+            "6200\tM\tplay L2=No R2=No db=0\n",
+            "6250\tS\ts000220500\n",
+        );
+        let output = replay_text(log);
+        let stages: Vec<_> = output.lines().filter(|line| line.contains("忍杀·") && !line.ends_with("忍杀·起手")).collect();
+        assert_eq!(stages, ["2.1\t忍杀·刺入", "4.3\t忍杀·拔刀", "4.9\t忍杀·终结"]);
+    }
+
+    #[test]
+    fn known_plunge_uses_its_swing_and_withdrawal_cues_after_a_long_fall() {
+        let log = concat!(
+            "# companion qpf=1000 qpc=1000\n",
+            "1000\tBTN\t000008\n",
+            "1050\tM\tplay L2=No R2=No db=200510310\n",
+            "1100\tS\tc999999991\n",
+            "4000\tS\ts000220500\n",
+            "4300\tS\tc000004310\n",
+            "4500\tS\ts000220500\n",
+            "4501\tS\ts000229500\n",
+            "7300\tS\tc000004172\n",
+            "7301\tS\ts000220500\n",
+            "7302\tS\ts000220500\n",
+            "8000\tM\tplay L2=No R2=No db=0\n",
+        );
+        let output = replay_text(log);
+        let stages: Vec<_> = output.lines().filter(|line| line.contains("忍杀·") && !line.ends_with("忍杀·起手")).collect();
+        assert_eq!(stages, ["3.5\t忍杀·落下刺入", "6.3\t忍杀·拔刀"]);
     }
 
     #[test]

@@ -15,6 +15,7 @@
 
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc)]
 
+mod deathblow;
 mod gamemem;
 mod hook;
 #[cfg(feature = "memlog")]
@@ -326,12 +327,16 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Rec::Start { t, tid, ev, res, name, group, cat, pos, lis, fwd }) => {
                 let name = txt(&name);
-                let takeoff = movement::is_footstep_sound(&name) && gamemem::exe_verified()
-                    && movement::is_jump_takeoff(&game) && (0.0..=12.0).contains(&crate::ms(qpc() - t));
-                let (cue, routing) = if takeoff {
-                    (movement::TAKEOFF_CUE, " routed=movement.step.takeoff")
-                } else {
-                    (name.as_str(), "")
+                let step = (movement::is_footstep_sound(&name) && gamemem::exe_verified()).then(|| {
+                    let step = movement::footstep(&game);
+                    if (0.0..=12.0).contains(&crate::ms(qpc() - t)) { step } else { movement::Footstep::Unknown }
+                });
+                let (cue, routing) = match step {
+                    Some(movement::Footstep::Takeoff) => (movement::TAKEOFF_CUE, " routed=movement.step.takeoff"),
+                    Some(movement::Footstep::Left) => (name.as_str(), " foot=L"),
+                    Some(movement::Footstep::Right) => (name.as_str(), " foot=R"),
+                    Some(movement::Footstep::Unknown) => (name.as_str(), " foot=?"),
+                    None => (name.as_str(), ""),
                 };
                 let (d, side) = match pos {
                     Some(p) => {
@@ -345,7 +350,8 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
                 let _ = writeln!(w, "{:.2}\tSTART\t{name}\t{}\t{}\t{d}\t{side}\tres={res} tid={tid} ev={ev:x}{routing}", ms(t), txt(&group), txt(&cat));
                 let dist = pos.map(|p| (0..3).map(|i| (p.0[i] - lis.0[i]).powi(2)).sum::<f32>().sqrt()).unwrap_or(0.0);
                 let pan = side.parse::<f32>().unwrap_or(0.0);
-                send(format!("S\t{t}\t{cue}\t{dist:.2}\t{pan:.2}"));
+                let foot = step.map_or("", movement::Footstep::side);
+                send(format!("S\t{t}\t{cue}\t{dist:.2}\t{pan:.2}\t{foot}"));
             }
             Ok(Rec::Stop { t, ev, immediate }) => {
                 let _ = writeln!(w, "{:.2}\tSTOP\t\t\t\t\t\t\t\tev={ev:x} imm={immediate}", ms(t));

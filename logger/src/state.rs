@@ -9,6 +9,7 @@
 //! idle = no player (menus, loading). off = unknown game build: nothing is read at all.
 //! Confirmed tool activations use a separate datagram: A <qpc> <action>.
 
+use crate::deathblow::Deathblow;
 use crate::gamemem::*;
 use crate::movement::{Landing, LANDING_CUE};
 use std::time::Duration;
@@ -675,11 +676,13 @@ fn run(send: &impl Fn(&str)) {
     let (mut last, mut sent_at) = (String::new(), f64::MIN);
     let mut contact = ContactReport::default();
     let mut landing = Landing::default();
+    let mut deathblow = Deathblow::default();
     loop {
         let clock = crate::qpc();
         let t = crate::ms(clock);
         let player = w.g.player().ok();
         let landed = landing.poll(t, &w.g, player.as_ref());
+        let deathblow_clip = deathblow.poll(&w.g, player.as_ref());
         let f = player.as_ref().map(|p| w.read_player(p, t));
         let held = player.as_ref().and_then(|p| {
             // Game-side prosthetic action, including remapped controls.
@@ -688,7 +691,10 @@ fn run(send: &impl Fn(&str)) {
             value.is_finite().then_some(value > 0.0)
         });
         let spent_tool = tool_use.sample(t, f.as_ref(), held);
-        let line = rep.line(f.as_ref(), t);
+        let mut line = rep.line(f.as_ref(), t);
+        if f.is_some() {
+            line.push_str(&format!(" db={deathblow_clip} db_ninjutsu=1"));
+        }
         if line != last || t - sent_at >= 250.0 {
             send(&format!("M\t{clock}\t{line}"));
             last = line;

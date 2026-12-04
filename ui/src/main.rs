@@ -10,6 +10,7 @@ mod names;
 
 use eframe::egui;
 use probe::serve::{Handle, Options};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -49,10 +50,21 @@ fn tell(text: &str) {
     unsafe { MessageBoxW(std::ptr::null_mut(), w(text).as_ptr(), w("Sekiro-Dualsense").as_ptr(), 0x30) };
 }
 
+fn log_panics(path: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(log, "{info}\n{}", std::backtrace::Backtrace::force_capture());
+        }
+        previous(info);
+    }));
+}
+
 fn main() {
+    let dir = exe_dir();
+    log_panics(dir.join("crash.log"));
     // Creates companion.cfg, or adds the sections a new version brings, before anyone reads it.
     let path = probe::config::Config::load().path;
-    let dir = exe_dir();
     if let Err(e) = std::fs::read_to_string(&path) {
         tell(&format!("打不开设置文件：
 {}
@@ -68,7 +80,13 @@ fn main() {
     let option = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let (page, theme) = (option("--page"), option("--theme"));
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Sekiro-Dualsense").with_inner_size([860.0, 640.0]).with_min_inner_size([680.0, 420.0]).with_icon(egui::IconData { rgba: icon::rgba(64), width: 64, height: 64 }),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Sekiro-Dualsense")
+            .with_inner_size([860.0, 640.0])
+            .with_min_inner_size([680.0, 420.0])
+            // The UI does not accept files. Avoid winit's fatal RegisterDragDrop failure on Windows.
+            .with_drag_and_drop(false)
+            .with_icon(egui::IconData { rgba: icon::rgba(64), width: 64, height: 64 }),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

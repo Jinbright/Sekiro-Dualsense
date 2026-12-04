@@ -235,10 +235,7 @@ impl<M: Mem> Sampler<M> {
         if let Some(a) = self.g.ptr(modules + 0x10) {
             self.animations(t, k, a);
         }
-        if let Some(th) = self.g.ptr(modules + 0x88) {
-            let kind = self.g.ptr(th + 0x10).and_then(|e| self.g.u16(e + 0x18));
-            self.every(t, &format!("{k}.throw"), kind);
-        }
+        self.every(t, &format!("{k}.throw"), self.g.throw_kind(modules));
     }
 
     fn hit_record(&mut self, t: f64, k: &str, b: &[u8; F_LEN]) {

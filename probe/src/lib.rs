@@ -8,6 +8,7 @@ pub mod cfgfile;
 pub mod config;
 pub mod hid;
 pub mod latdiag;
+mod playtrace;
 pub mod preset;
 mod quickitems;
 pub mod record;

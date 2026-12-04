@@ -3,6 +3,7 @@
 //! WASAPI side: find the DualSense render endpoint, open it in several modes,
 //! and synthesise haptic patterns into channels 3/4 (back left / back right).
 
+use crate::playtrace::{AudioTrace, PATTERN_MASK};
 use crate::{ms, qpc};
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -90,6 +91,7 @@ pub const P_PUPPETEER: u32 = 104;
 pub const P_BLOODSMOKE: u32 = 105;
 pub const P_BESTOWAL: u32 = 106;
 const PUPPETEER_SECONDS: f32 = 1.4;
+const BLOODSMOKE_TAIL_SECONDS: f32 = 1.6;
 const BESTOWAL_SECONDS: f32 = 2.6;
 const SPEAR_SWEEP_SECONDS: f32 = 1.28;
 /// Recorded samples (mono f32, 48 kHz). Patterns 300 + k play SAMPLE[k].
@@ -584,9 +586,10 @@ fn render(p: u32, n: u32, noise: &mut u32) -> Option<(f32, f32, f32)> {
         }
         P_BLOODSMOKE => {
             let u = t - PUPPETEER_SECONDS;
-            let envelope = (u / 0.07).min(1.0) * (1.0 - u / 0.8).max(0.0).powi(2);
-            let eddies = 0.72 + 0.28 * (TAU * 7.0 * u).sin();
-            (envelope * eddies * (0.48 * sine(54.0) + 0.16 * sine(68.0) + 0.12 * rnd()), PUPPETEER_SECONDS + 0.8)
+            let remaining = (1.0 - u / BLOODSMOKE_TAIL_SECONDS).max(0.0);
+            let envelope = (u / 0.10).min(1.0) * remaining * (0.70 + 0.30 * remaining);
+            let eddies = 0.86 + 0.14 * (TAU * 6.0 * u).sin();
+            (envelope * eddies * (0.68 * sine(63.0) + 0.16 * sine(54.0) + 0.08 * rnd()), PUPPETEER_SECONDS + BLOODSMOKE_TAIL_SECONDS)
         }
         P_BESTOWAL => {
             let accent = |onset: f32, frequency: f32, time_constant: f32| {
@@ -654,8 +657,18 @@ mod tests {
         for ms in (0..1400).step_by(5) {
             assert_eq!(render(P_PUPPETEER, ms * 48, &mut a), render(P_BLOODSMOKE, ms * 48, &mut b));
         }
-        assert!(render(P_BLOODSMOKE, 1703 * 48, &mut b).is_some_and(|sample| sample.0.abs() > 0.01));
-        assert!(render(P_BLOODSMOKE, 2201 * 48, &mut b).is_none());
+        let mut rms = |start_ms: u32, end_ms: u32| {
+            let range = start_ms * 48..end_ms * 48;
+            let frames = range.len() as f32;
+            let power = range.map(|frame| render(P_BLOODSMOKE, frame, &mut b).unwrap().0.powi(2)).sum::<f32>();
+            (power / frames).sqrt()
+        };
+        let opening = rms(1500, 1600);
+        let extended = rms(2300, 2400);
+        let ending = rms(2900, 3000);
+        assert!(opening > 0.24 && (0.10..opening).contains(&extended) && ending < extended * 0.25);
+        assert!(render(P_BLOODSMOKE, 3001 * 48, &mut b).is_none());
+        assert_eq!(duration_ms(P_BLOODSMOKE), 3000.0);
     }
 
     #[test]
@@ -768,6 +781,7 @@ pub struct Stream {
     cmd: Arc<AtomicU64>,
     divine_gust: Arc<AtomicU64>,
     spk: Arc<AtomicU64>,
+    trace: Option<AudioTrace>,
     pub pickup_qpc: Arc<AtomicI64>,
     pub glitches: Arc<AtomicU32>,
     pub desc: String,
@@ -778,6 +792,10 @@ pub struct Stream {
 
 impl Stream {
     pub fn open(mode: Mode) -> Result<Self> {
+        Self::open_traced(mode, None)
+    }
+
+    pub(crate) fn open_traced(mode: Mode, trace: Option<AudioTrace>) -> Result<Self> {
         let cmd = Arc::new(AtomicU64::new(0));
         let divine_gust = Arc::new(AtomicU64::new(0));
         let wind = divine_gust.clone();
@@ -788,15 +806,16 @@ impl Stream {
         let alive = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel();
         let (c, k, p, g, s, a) = (cmd.clone(), spk.clone(), pick.clone(), gl.clone(), stop.clone(), alive.clone());
+        let audio_trace = trace.clone();
         let th = std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if let Err(e) = run(mode, &tx, &c, &wind, &k, &p, &g, &s) {
+            if let Err(e) = run(mode, &tx, &c, &wind, &k, &p, &g, &s, audio_trace.as_ref()) {
                 let _ = tx.send(Err(e));
             }
             a.store(false, SeqCst);
         });
         match rx.recv().unwrap_or_else(|_| Err(Error::new(E_FAIL, "audio thread died"))) {
-            Ok(desc) => Ok(Self { cmd, divine_gust, spk, pickup_qpc: pick, glitches: gl, desc, stop, alive, th: Some(th) }),
+            Ok(desc) => Ok(Self { cmd, divine_gust, spk, trace, pickup_qpc: pick, glitches: gl, desc, stop, alive, th: Some(th) }),
             Err(e) => {
                 let _ = th.join();
                 Err(e)
@@ -812,8 +831,19 @@ impl Stream {
     }
     /// Same, scaled: 1.0 = as designed. Values above 1 get louder until the output clips.
     pub fn trigger_gain(&self, p: u32, gain: f32) {
+        self.trigger_traced_gain(p, gain, 0);
+    }
+
+    pub(crate) fn trigger_traced_gain(&self, p: u32, gain: f32, id: u32) {
         let command = if p == P_DIVINE_GUST { &self.divine_gust } else { &self.cmd };
-        command.store((gain.max(0.0).to_bits() as u64) << 32 | p as u64, SeqCst);
+        let gain = u64::from(gain.max(0.0).to_bits()) << 32;
+        if let Some(trace) = &self.trace {
+            let pattern = if p <= PATTERN_MASK { p } else { P_SILENCE };
+            let old = command.swap(gain | u64::from((id << 12) | pattern), SeqCst);
+            trace.mark(old as u32 >> 12, "overwritten-before-pickup", id);
+        } else {
+            command.store(gain | u64::from(p), SeqCst);
+        }
     }
 
     /// Second voice: controller speaker (channels 1/2), independent of the haptic voice.
@@ -835,7 +865,7 @@ impl Drop for Stream {
     }
 }
 
-unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, divine_gust: &AtomicU64, spk: &AtomicU64, pick: &AtomicI64, gl: &AtomicU32, stop: &AtomicBool) -> Result<()> {
+unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, divine_gust: &AtomicU64, spk: &AtomicU64, pick: &AtomicI64, gl: &AtomicU32, stop: &AtomicBool, trace: Option<&AudioTrace>) -> Result<()> {
     let dev = find_device()?;
     let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let mix = client.GetMixFormat()?;
@@ -903,16 +933,34 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, di
     let mut noise2 = 0x8765_4321u32;
     let mut wind_noise = 0x3abc_2121u32;
     let mut wind_voice: Option<(u32, f32)> = None;
+    let (mut active_id, mut wind_id) = (0, 0);
+    let decode = |command: u64| {
+        let key = command as u32;
+        if trace.is_some() { (key & PATTERN_MASK, key >> 12) } else { (key, 0) }
+    };
+    let mark = |id, stage, related| {
+        if let Some(trace) = trace {
+            trace.mark(id, stage, related);
+        }
+    };
     let mut fill = |frames: u32| -> Result<()> {
         let new = cmd.swap(0, SeqCst);
-        if new as u32 != 0 {
-            pat = new as u32;
+        let (pattern, start_id) = decode(new);
+        if pattern != 0 {
+            mark(active_id, "interrupted", start_id);
+            active_id = start_id;
+            mark(start_id, "picked-up", 0);
+            pat = pattern;
             vg = f32::from_bits((new >> 32) as u32);
             pos = 0;
             pick.store(qpc(), SeqCst);
         }
         let wind_cmd = divine_gust.swap(0, SeqCst);
+        let (_, wind_start) = decode(wind_cmd);
         if wind_cmd != 0 {
+            mark(wind_id, "interrupted", wind_start);
+            wind_id = wind_start;
+            mark(wind_start, "picked-up", 0);
             wind_voice = Some((0, f32::from_bits((wind_cmd >> 32) as u32)));
             pick.store(qpc(), SeqCst);
         }
@@ -923,7 +971,11 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, di
             }
             svoices.push((snew as u32, -((snew >> 32) as i64)));
         }
-        let p = rc.GetBuffer(frames)?;
+        let p = rc.GetBuffer(frames).inspect_err(|_| {
+            mark(active_id, "buffer-error", 0);
+            mark(wind_id, "buffer-error", 0);
+        })?;
+        let (mut finished, mut wind_finished) = (0, 0);
         for f in 0..frames as usize {
             let (mut l, mut r, fr) = match if pat != 0 { render(pat, pos, &mut noise) } else { None } {
                 Some(v) => {
@@ -932,6 +984,9 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, di
                 }
                 None => {
                     pat = 0;
+                    if active_id != 0 {
+                        finished = std::mem::take(&mut active_id);
+                    }
                     (0.0, 0.0, 0.0)
                 }
             };
@@ -942,7 +997,10 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, di
                         r += wind_r * *gain;
                         *pos += 1;
                     }
-                    None => wind_voice = None,
+                    None => {
+                        wind_voice = None;
+                        wind_finished = std::mem::take(&mut wind_id);
+                    }
                 }
             }
             let mut sv = 0.0f32;
@@ -976,7 +1034,17 @@ unsafe fn run(mode: Mode, tx: &mpsc::Sender<Result<String>>, cmd: &AtomicU64, di
                 }
             }
         }
-        rc.ReleaseBuffer(frames, 0)
+        let result = rc.ReleaseBuffer(frames, 0);
+        if result.is_ok() {
+            mark(start_id, "submitted", 0);
+            mark(wind_start, "submitted", 0);
+            mark(finished, "finished", 0);
+            mark(wind_finished, "finished", 0);
+        } else {
+            mark(active_id.max(finished), "buffer-error", 0);
+            mark(wind_id.max(wind_finished), "buffer-error", 0);
+        }
+        result
     };
     fill(total)?;
     client.Start()?;
