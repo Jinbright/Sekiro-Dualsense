@@ -6,7 +6,7 @@
 > 非官方、粉丝制作的 mod，与 FromSoftware、Activision、Sony 没有任何关系，相关商标归各自所有者。
 > 本仓库**不包含任何游戏文件或游戏音频**。
 
-**当前版本为 0.5.5。** 实机测试覆盖 Windows、游戏 1.06 和 USB 有线 DualSense。
+**当前版本为 0.5.6。** 实机测试覆盖 Windows、游戏 1.06 和 USB 有线 DualSense。[更新记录](CHANGELOG.md)
 
 ## 功能
 
@@ -32,21 +32,21 @@
 
 ## 安装
 
-1. 从 [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases) 下载并解压，或自己编译（见[开发](docs/DEVELOPMENT.md)）得到 `dist` 文件夹。下面的 `dist` 就是解压出来的文件夹。
-2. 把 `dist\game\xinput1_3.dll` 复制到 `sekiro.exe` 所在的文件夹。
-3. 每次玩之前先打开 `dist\Sekiro-Dualsense.exe`，再启动游戏。窗口可以最小化，关掉它触感就停了。（不想要界面就用 `dist\start.cmd`，功能相同。两个不要同时开。）
+1. 从 [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases) 下载并解压，或用 `build.ps1 -Play` 生成 `dist-play` 游玩目录。构建方式见[开发](docs/DEVELOPMENT.md)。
+2. 把 `game\xinput1_3.dll` 复制到 `sekiro.exe` 所在的文件夹。
+3. 每次玩之前先打开 `Sekiro-Dualsense.exe`，确认「游玩」页的连接状态，再启动游戏。游玩期间窗口可以最小化。
 
 **升级旧版**时关闭游戏和伴随程序，替换游戏目录里的 DLL，把旧版程序旁的 `companion.cfg`、`presets` 和自备录音复制到新版对应位置。
 
-**卸载**时删除游戏目录中由本模组安装的 `xinput1_3.dll`。如果安装前备份了其他模组的同名 DLL，可以恢复那份备份。`sekiro_probe.tsv` 是可选的本地日志。
+**卸载**时删除游戏目录中由本模组安装的 `xinput1_3.dll`。如果安装前备份了其他模组的同名 DLL，可以恢复那份备份。游戏目录里的 `sekiro_probe.tsv` 是本地日志，可一并移除。
 
-如果退出游戏后扳机还有阻力，运行 `probe.exe triggers off`。
+如果退出游戏后扳机还有阻力，关闭伴随程序。也可使用开发包里的 `probe.exe triggers off`。
 
 ## 调节
 
-在 `Sekiro-Dualsense.exe` 的窗口里调：每种触感的开关、强度、波形，扳机的手感，扬声器，还能试震、撤销和存预设。
+在 `Sekiro-Dualsense.exe` 中可以调整每种触感的开关、强度和波形，也可以设置扳机和扬声器、试震、撤销改动并保存预设。
 
-「工具」页顶部可以按忍义手家族筛选。共用反馈的型号使用同一个滑块，独立的蓄力、追击或爆炸效果有自己的滑块。「扳机」页可以调节 R2 的家族阻力。
+「游玩」显示连接状态、总强度和脚步开关。「忍义手」按家族筛选，共用反馈的型号共用滑块，独立的蓄力、追击或爆炸效果有自己的滑块。「扳机」页可以调节 R2 的家族阻力。
 
 设置都存在同一个文件 `companion.cfg` 里，也可以直接手改，窗口只会动你改过的那几行。第一次运行会在程序旁生成它，保存后约 1 秒生效，不用重启。软件更新时只会补上新触感，不会改动你调过的数值。
 
@@ -62,11 +62,11 @@ enabled = yes
 
 出于版权原因，仓库里没有游戏原声，没有录音时手柄扬声器不发声。想要原声，可以自己录：
 
-运行 `dist\record-sound.cmd`，按提示操作即可。或者手动：
+使用[开发包](docs/DEVELOPMENT.md)里的 `dist\record-sound.cmd` 录制，再把 `assets\candidates` 下的个人录音复制到游玩目录对应位置。也可以在开发包手动录制：
 
 1. 游戏里把音乐和语音调到 0，音效最大。
 2. 运行 `probe.exe record 600 cap.wav`，再去弹刀十次以上（只录游戏自己的声音，不录麦克风）。
-   `Sekiro-Dualsense.exe`（或 `start.cmd`）要一直开着，第 3 步需要它写的 `session.tsv`。
+   以 `Sekiro-Dualsense.exe --log-session` 或 `start.cmd` 保持伴随程序运行，第 3 步需要它写的 `session.tsv`。
 3. `probe.exe rank cap.wav session.tsv assets\candidates` 自动挑出几段，放进 `assets\candidates` 即可。
 
 录下的声音只供你自己使用，请不要分享或提交到仓库。
@@ -103,6 +103,8 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读
 
 An unofficial, fan-made mod that gives *Sekiro: Shadows Die Twice* (PC) real DualSense **haptics**, **adaptive triggers** and a **controller-speaker** deflect sound. Wired USB only, tested on game version 1.06 with one PC and one controller. Contains no game files or game audio.
 
-The `xinput1_3.dll` proxy reports FMOD sound events. On the supported game build it also reads grapple and prosthetic availability, player action state, and attack contacts. `Sekiro-Dualsense.exe` provides the settings window and plays the effects. `companion.exe` is the command-line alternative. Version 0.5.5 filters takeoff sounds out of footsteps and uses ground contact to trigger landing feedback after jumps and falls. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for build instructions and [docs/EVENTS.md](docs/EVENTS.md) for trigger details.
+Version 0.5.6 routes recognized footsteps to the matching grip, refines action-based haptics for deathblows and prosthetics, and adds a Play dashboard for connection status, overall strength, and footsteps.
+
+Download and extract the Windows play archive from [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases). Copy `game/xinput1_3.dll` next to `sekiro.exe`, then start `Sekiro-Dualsense.exe` before launching the game. The development build also provides the command-line companion and recording tools. See [development instructions](docs/DEVELOPMENT.md) and the [event reference](docs/EVENTS.md).
 
 Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -74,16 +74,18 @@ fn main() {
 请把整个文件夹放到可以写入的地方（不要放在 Program Files 里）再打开。", path.display()));
         return;
     }
-    let engine = Arc::new(Mutex::new(Handle::start(Options { log: Some(dir.join("session.tsv")), secs: u64::MAX / 2000, quiet: false, wait: true, console: false })));
-
     let args: Vec<String> = std::env::args().collect();
+    let log = (args.iter().any(|arg| arg == "--log-session")
+        || std::env::var_os("SDS_PLAYBACK_TRACE").is_some_and(|value| value == "1"))
+        .then(|| dir.join("session.tsv"));
+    let engine = Arc::new(Mutex::new(Handle::start(Options { log, secs: u64::MAX / 2000, quiet: false, wait: true, console: false })));
     let option = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let (page, theme) = (option("--page"), option("--theme"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sekiro-Dualsense")
-            .with_inner_size([860.0, 640.0])
-            .with_min_inner_size([680.0, 420.0])
+            .with_inner_size([960.0, 680.0])
+            .with_min_inner_size([720.0, 480.0])
             // The UI does not accept files. Avoid winit's fatal RegisterDragDrop failure on Windows.
             .with_drag_and_drop(false)
             .with_icon(egui::IconData { rgba: icon::rgba(64), width: 64, height: 64 }),
@@ -103,13 +105,20 @@ fn main() {
                     Some("dark") => egui::ThemePreference::Dark,
                     _ => egui::ThemePreference::System,
                 });
-                // The stock greys are hard to read at a glance next to a game.
-                for (theme, text) in [(egui::Theme::Dark, 215), (egui::Theme::Light, 35)] {
+                use egui::Color32 as C;
+                for (theme, paper, surface, selection, accent, text) in [
+                    (egui::Theme::Dark, C::from_rgb(24, 25, 28), C::from_rgb(31, 32, 37), C::from_rgb(76, 41, 41), C::from_rgb(241, 167, 157), 225),
+                    (egui::Theme::Light, C::from_rgb(247, 247, 249), C::from_rgb(255, 255, 255), C::from_rgb(248, 220, 215), C::from_rgb(134, 45, 38), 33),
+                ] {
                     cc.egui_ctx.style_mut_of(theme, |s| {
-                        s.visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(text);
+                        s.visuals.panel_fill = paper;
+                        s.visuals.window_fill = surface;
+                        s.visuals.selection.bg_fill = selection;
+                        s.visuals.selection.stroke.color = accent;
+                        s.visuals.widgets.noninteractive.fg_stroke.color = C::from_gray(text);
                         s.visuals.weak_text_alpha = 0.7;
-                        s.spacing.item_spacing.y = 6.0;
-                        s.spacing.interact_size.y = 22.0;
+                        s.spacing.item_spacing = egui::vec2(9.0, 7.0);
+                        s.spacing.interact_size.y = 24.0;
                     });
                 }
                 Ok(Box::new(app::App::new(e, path, dir, page)?))
@@ -119,9 +128,7 @@ fn main() {
     engine.lock().unwrap_or_else(|e| e.into_inner()).stop();
     match r {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tell(&format!("窗口打不开：{e}
-
-可以改用 start.cmd，功能相同，只是没有界面。")),
+        Ok(Err(e)) => tell(&format!("窗口打不开：{e}")),
         Err(_) => tell("程序出错，已退出。扳机已经松开，设置没有丢。"),
     }
 }

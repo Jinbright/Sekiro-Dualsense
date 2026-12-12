@@ -47,7 +47,8 @@ impl App {
             engine,
             defaults: Doc::parse(DEFAULT),
             dir,
-            page: page.and_then(|p| PAGES.iter().find(|x| x.1 == p)).map_or(Page::Combat, |x| x.0),
+            page: page.as_deref().and_then(|p| PAGES.iter().find(|x| x.1 == p))
+                .map_or(if page.as_deref() == Some("工具") { Page::Tools } else { Page::Home }, |x| x.0),
             tool_family: None,
             st: Status::default(),
             last_poll: now,
@@ -168,9 +169,56 @@ impl App {
 
     // ------------------------------------------------------------ pages
 
+    fn home(&mut self, ui: &mut Ui) {
+        let game = if self.st.in_play { "游戏中" } else if self.st.state_known { "菜单或读盘" }
+            else if self.st.game { "仅收到音效" } else { "等待游戏" };
+        let cards = [
+            ("DualSense", if self.st.pad { "USB 已连接" } else { "请用 USB 线连接" }, self.st.pad),
+            ("触觉音频", if self.st.audio { "四声道就绪" } else { "等待音频通道" }, self.st.audio),
+            ("游戏", game, self.st.in_play),
+        ];
+        ui.columns(cards.len(), |columns| {
+            for (column, (label, value, ok)) in columns.iter_mut().zip(cards) {
+                egui::Frame::group(column.style()).fill(column.visuals().window_fill).inner_margin(12.0).show(column, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.weak(label);
+                    ui.horizontal(|ui| {
+                        Self::dot(ui, ok, value, value);
+                    });
+                });
+            }
+        });
+        if !self.st.game && !self.st.state_known {
+            ui.add_space(5.0);
+            ui.label("启动《只狼》后，将此窗口保持运行。可以最小化。");
+        }
+        ui.add_space(14.0);
+        egui::Frame::group(ui.style()).fill(ui.visuals().window_fill).inner_margin(14.0).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading("总强度");
+            ui.add_space(3.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - 74.0).min(340.0);
+            self.slide(ui, "general", "master", "触感倍率", 0.0..=2.0, 0.05);
+            self.check(ui, "effect:脚步", "enabled", "脚步反馈");
+        });
+        if self.st.in_play {
+            ui.add_space(14.0);
+            ui.heading("当前装备");
+            egui::Grid::new("equipped").spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label("忍义手");
+                ui.label(self.st.tool.map_or("—".into(), names::tool));
+                ui.end_row();
+                ui.label("纸人 / 一次消耗");
+                let value = |n: Option<i32>| n.map_or("—".into(), |v| v.to_string());
+                ui.label(format!("{} / {}", value(self.st.emblems), value(self.st.cost)));
+                ui.end_row();
+            });
+        }
+    }
+
     fn tool_filters(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(self.tool_family.is_none(), "全部").clicked() {
+            if ui.selectable_label(self.tool_family.is_none(), "全部家族").clicked() {
                 self.tool_family = None;
             }
             for (index, (family, _)) in names::TOOL_FAMILIES.iter().enumerate() {
@@ -189,12 +237,11 @@ impl App {
             .cloned().collect();
         // Sections added by updates sit at the end of the file; here they go where they belong.
         list.sort_by_key(|e| names::order(&e.label));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 220.0;
-            self.slide(ui, "general", "master", "总强度", 0.0..=2.0, 0.05);
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.auto_play, "松开滑块时试震");
-            let reset_label = if family.is_some() { "本分类恢复默认" } else { "本页恢复默认" };
-            if ui.button(reset_label).clicked() {
+            ui.separator();
+            let reset_label = if family.is_some() { "恢复本分类默认" } else { "恢复本页默认" };
+            if ui.add_enabled(!list.is_empty(), egui::Button::new(reset_label)).clicked() {
                 let mut items = vec![];
                 for e in &list {
                     for k in ["enabled", "strength", "pattern"] {
@@ -209,80 +256,119 @@ impl App {
             ui.weak("这里放你在设置文件里自己加的触感，现在还没有。");
         }
         let groups = match page {
+            Page::Combat => Some(names::COMBAT_GROUPS),
             Page::Tools => Some(names::TOOL_FAMILIES),
             Page::Items => Some(names::ITEM_FAMILIES),
             _ => None,
         };
         if let Some(groups) = groups {
             for (index, (name, labels)) in groups.iter().enumerate() {
-                let first = list.iter().position(|e| labels.contains(&e.label.as_str()));
-                let last = list.iter().rposition(|e| labels.contains(&e.label.as_str()));
-                if let (Some(first), Some(last)) = (first, last) {
-                    ui.add_space(8.0);
-                    ui.strong(*name);
-                    self.effect_rows(ui, page, Some(index), &list[first..=last]);
+                let rows: Vec<_> = labels.iter().filter_map(|&label| list.iter().find(|e| e.label == label)).collect();
+                if !rows.is_empty() {
+                    ui.add_space(12.0);
+                    ui.heading(*name);
+                    self.effect_rows(ui, page, Some(index), rows);
                 }
             }
         } else {
-            self.effect_rows(ui, page, None, &list);
-        }
-        if page == Page::Moves {
-            ui.add_space(8.0);
-            ui.weak("跳跃没有独立的声音，和闪避靠按键区分。");
+            self.effect_rows(ui, page, None, list.iter().collect());
         }
     }
 
-    fn effect_rows(&mut self, ui: &mut Ui, page: Page, family: Option<usize>, list: &[Effect]) {
-        let w = (ui.available_width() - 430.0).clamp(120.0, 420.0);
-        egui::Grid::new(("effects", page as u8, family)).num_columns(5).min_col_width(0.0).spacing([12.0, 10.0]).show(ui, |ui| {
-            for e in list {
+    fn effect_rows(&mut self, ui: &mut Ui, page: Page, family: Option<usize>, list: Vec<&Effect>) {
+        if list.is_empty() {
+            return;
+        }
+        egui::Frame::group(ui.style()).fill(ui.visuals().window_fill).inner_margin(10.0).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let wide = ui.available_width() >= 615.0;
+            let name_width = 203.0;
+            let wave_width = 154.0;
+            let slider = if wide { (ui.available_width() - name_width - wave_width - 128.0).clamp(120.0, 340.0) }
+                else { (ui.available_width() - wave_width - 110.0).clamp(86.0, 260.0) };
+            for (index, e) in list.into_iter().enumerate() {
+                if index > 0 { ui.separator(); }
                 let s = section(&e.label);
-                let on = self.check(ui, &s, "enabled", "");
-                let display_name = names::effect_label(&e.label);
-                let label = match (page, family, display_name.split_once('·')) {
+                let display = names::effect_label(&e.label);
+                let label = match (page, family, display.split_once('·')) {
                     (Page::Tools, Some(index), Some((prefix, action))) if prefix == names::TOOL_FAMILIES[index].0 => action,
-                    _ => display_name,
+                    _ => display,
                 };
-                let name = if on { RichText::new(label) } else { RichText::new(label).weak() };
-                ui.spacing_mut().slider_width = w;
-                let l = ui.label(name);
-                let l = match e.label.as_str() {
-                    "琉璃之净火·喷射" => l.on_hover_text("弹簧式吹火筒、气长吹火筒和琉璃之净火共用此设置"),
-                    "喝葫芦" => l.on_hover_text("伤药葫芦和三种抗性葫芦共用此设置"),
-                    "灭火粉" => l.on_hover_text("解毒粉、灭火粉和驱怖粉共用此设置"),
-                    "月影糖" => l.on_hover_text("哼将糖、夜叉戮糖、哈将糖、刚躯糖和月隐糖共用此设置"),
-                    _ => l,
+                let tip = match e.label.as_str() {
+                    "琉璃之净火·喷射" => "弹簧式吹火筒、气长吹火筒和琉璃之净火共用此设置",
+                    "喝葫芦" => "伤药葫芦和三种抗性葫芦共用此设置",
+                    "灭火粉" => "解毒粉、灭火粉和驱怖粉共用此设置",
+                    "月影糖" => "哼将糖、夜叉戮糖、哈将糖、刚躯糖和月隐糖共用此设置",
+                    _ => display,
                 };
-                let done = self.bare_slider(ui, &s, "strength", l.id, 0.0..=3.0, 0.05);
-                let mut pattern = e.pattern;
-                egui::ComboBox::from_id_salt((&s, "pattern")).width(118.0).selected_text(names::pattern(PATTERNS.iter().find(|p| p.1 == e.pattern).map_or("none", |p| p.0))).show_ui(ui, |ui| {
-                    for (id, n) in PATTERNS {
-                        if ui.selectable_value(&mut pattern, *n, names::pattern(id)).clicked() {
-                            self.set(&s, "pattern", *id);
-                            self.store.end_drag();
-                        }
-                    }
-                });
-                if ui.button("试震").clicked() || (done && self.auto_play) || pattern != e.pattern {
-                    let strength = self.get(&s, "strength").parse().unwrap_or(1.0);
-                    self.send(Cmd::Play { pattern, strength, alternate: e.alternate });
+                if wide {
+                    ui.horizontal(|ui| {
+                        let label_id = ui.allocate_ui_with_layout(egui::vec2(name_width, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(name_width);
+                            self.effect_toggle(ui, &s, label, tip)
+                        }).inner;
+                        self.effect_controls(ui, e, &s, label_id, slider, wave_width);
+                    });
+                } else {
+                    let label_id = self.effect_toggle(ui, &s, label, tip);
+                    ui.horizontal_wrapped(|ui| self.effect_controls(ui, e, &s, label_id, slider, wave_width));
                 }
-                ui.end_row();
             }
         });
     }
 
+    fn effect_toggle(&mut self, ui: &mut Ui, section: &str, label: &str, tip: &str) -> egui::Id {
+        let mut on = self.get(section, "enabled") != "no";
+        let toggle = ui.checkbox(&mut on, label).on_hover_text(tip);
+        if toggle.changed() {
+            self.set(section, "enabled", if on { "yes" } else { "no" });
+            self.store.end_drag();
+        }
+        toggle.id
+    }
+
+    fn effect_controls(&mut self, ui: &mut Ui, e: &Effect, section: &str, label: egui::Id, slider: f32, wave_width: f32) {
+        ui.spacing_mut().slider_width = slider;
+        let done = self.bare_slider(ui, section, "strength", label, 0.0..=3.0, 0.05);
+        let mut pattern = e.pattern;
+        let current_pattern = PATTERNS.iter().find(|p| p.1 == e.pattern).map_or("none", |p| p.0);
+        egui::ComboBox::from_id_salt((section, "pattern")).width(wave_width).selected_text(names::pattern(current_pattern)).show_ui(ui, |ui| {
+            for (id, n) in PATTERNS {
+                if ui.selectable_value(&mut pattern, *n, names::pattern(id)).clicked() {
+                    self.set(section, "pattern", *id);
+                    self.store.end_drag();
+                }
+            }
+        }).response.on_hover_text("触感波形");
+        if ui.button("试震").clicked() || (done && self.auto_play) || pattern != e.pattern {
+            let strength = self.get(section, "strength").parse().unwrap_or(1.0);
+            self.send(Cmd::Play { pattern, strength, alternate: e.alternate });
+        }
+    }
+
     fn triggers(&mut self, ui: &mut Ui) {
-        for right in [false, true] {
-            let (s, title) = if right { ("trigger:R2", "R2  忍义手") } else { ("trigger:L2", "L2  钩绳") };
-            let i = if right { 0 } else { 1 };
-            ui.group(|ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.strong(title);
+        if ui.available_width() >= 675.0 {
+            ui.columns(2, |columns| {
+                self.trigger_card(&mut columns[0], false);
+                self.trigger_card(&mut columns[1], true);
+            });
+        } else {
+            self.trigger_card(ui, false);
+            ui.add_space(8.0);
+            self.trigger_card(ui, true);
+        }
+        ui.weak("“能用时才有”依赖游戏状态，读不到时会退回常驻阻力。");
+    }
+
+    fn trigger_card(&mut self, ui: &mut Ui, right: bool) {
+        let (s, title) = if right { ("trigger:R2", "R2  忍义手") } else { ("trigger:L2", "L2  钩绳") };
+        let i = usize::from(!right);
+        egui::Frame::group(ui.style()).fill(ui.visuals().window_fill).inner_margin(12.0).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.heading(title);
+                ui.horizontal_wrapped(|ui| {
                     self.check(ui, s, "enabled", "启用");
-                    ui.separator();
-                    let t = ui.checkbox(&mut self.trying[i], "试手感").on_hover_text("不用开游戏，勾上后扣动手柄扳机就能感觉到当前设置；离开这一页自动取消");
+                    let t = ui.checkbox(&mut self.trying[i], "试手感").on_hover_text("勾上后扣动扳机即可测试，离开本页自动取消");
                     if t.changed() {
                         self.last_try = Instant::now() - Duration::from_secs(1);
                     }
@@ -299,16 +385,18 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
-                ui.spacing_mut().slider_width = 200.0;
-                egui::Grid::new(s).num_columns(4).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("什么时候有阻力");
-                    self.choice(ui, s, "when", names::WHEN, 200.0, "什么时候有阻力");
+                ui.spacing_mut().slider_width = (ui.available_width() - 161.0).clamp(100.0, 195.0);
+                egui::Grid::new(s).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("阻力时机");
+                    self.choice(ui, s, "when", names::WHEN, 151.0, "什么时候有阻力");
+                    ui.end_row();
                     ui.label("阻力类型");
-                    self.choice(ui, s, "mode", names::MODE, 200.0, "阻力类型");
+                    self.choice(ui, s, "mode", names::MODE, 151.0, "阻力类型");
                     ui.end_row();
                     let mode = self.get(s, "mode");
                     let first = if mode == "weapon" { 2.0..=7.0 } else { 0.0..=9.0 };
                     self.slide(ui, s, "start", "开始位置", first, 1.0);
+                    ui.end_row();
                     if mode == "weapon" {
                         let start: f64 = self.get(s, "start").parse().unwrap_or(2.0);
                         let l = ui.label("结束位置");
@@ -321,27 +409,26 @@ impl App {
                     self.slide(ui, s, "strength", "阻力强度", 0.0..=8.0, 1.0);
                     ui.end_row();
                     if right && mode == "weapon" {
-                        self.slide(ui, s, "firecracker_strength", "爆竹阻力", 0.0..=8.0, 1.0);
-                        self.slide(ui, s, "umbrella_strength", "机关伞阻力", 0.0..=8.0, 1.0);
-                        ui.end_row();
-                        self.slide(ui, s, "axe_strength", "机关斧最大阻力", 0.0..=8.0, 1.0);
-                        self.slide(ui, s, "divine_strength", "神隐最大阻力", 0.0..=8.0, 1.0);
-                        ui.end_row();
-                        self.slide(ui, s, "whistle_strength", "口哨最大阻力", 0.0..=8.0, 1.0);
-                        ui.end_row();
+                        for (key, label) in [
+                            ("firecracker_strength", "爆竹阻力"), ("umbrella_strength", "机关伞阻力"),
+                            ("axe_strength", "机关斧最大阻力"), ("divine_strength", "神隐最大阻力"),
+                            ("whistle_strength", "口哨最大阻力"),
+                        ] {
+                            self.slide(ui, s, key, label, 0.0..=8.0, 1.0);
+                            ui.end_row();
+                        }
                     }
                     ui.label("触发时的反馈");
-                    self.choice(ui, s, "kick_mode", names::KICK_MODE, 200.0, "触发时的反馈");
+                    self.choice(ui, s, "kick_mode", names::KICK_MODE, 151.0, "触发时的反馈");
+                    ui.end_row();
                     self.slide(ui, s, "kick_strength", "反馈强度", 0.0..=8.0, 1.0);
                     ui.end_row();
                     self.slide(ui, s, "kick_ms", "反馈时长 ms", 0.0..=600.0, 10.0);
+                    ui.end_row();
                     self.slide(ui, s, "kick_freq", "振动频率 Hz", 1.0..=120.0, 1.0);
                     ui.end_row();
                 });
-            });
-            ui.add_space(8.0);
-        }
-        ui.weak("“能用时才有”只支持游戏 1.06，读不到游戏状态时会自动变成“一直有”。");
+        });
     }
 
     fn speaker(&mut self, ui: &mut Ui) {
@@ -349,7 +436,7 @@ impl App {
         ui.add_space(6.0);
         if self.st.samples == 0 {
             ui.label("还没有弹刀录音，所以扬声器不会出声。");
-            ui.weak("关掉本程序，运行 record-sound.cmd 录你自己游戏的声音，再打开就有了。");
+            ui.weak("把自己的弹刀录音放进 assets/candidates 后重新打开程序。录制方式见游玩说明。");
         } else {
             ui.label(format!("已载入 {} 段录音", self.st.samples));
         }
@@ -585,20 +672,13 @@ impl eframe::App for App {
             }
         }
         egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
-                Self::dot(ui, self.st.pad && self.st.audio, "手柄已连接", if self.st.pad || self.st.audio { "手柄只连上一部分" } else { "没找到手柄" });
-                ui.separator();
-                Self::dot(ui, self.st.game, if self.st.in_play { "游戏中" } else { "游戏已连接" }, "等待游戏");
-                if self.st.in_play {
+                ui.strong("Sekiro DualSense");
+                if self.page != Page::Home {
                     ui.separator();
-                    ui.label(format!("L2 {}", if self.st.ready[1] == Ready::Yes { "可钩绳" } else { "不能钩绳" }));
-                    ui.separator();
-                    ui.label(match (self.st.emblems, self.st.cost) {
-                        (Some(n), Some(c)) => format!("R2 纸人 {n}，需要 {c}"),
-                        (Some(n), None) => format!("R2 纸人 {n}"),
-                        _ => "R2".into(),
-                    });
+                    Self::dot(ui, self.st.pad && self.st.audio, "手柄就绪", "等待手柄");
+                    Self::dot(ui, self.st.game, if self.st.in_play { "游戏中" } else { "游戏已连接" }, "等待游戏");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(self.store.can_redo(), egui::Button::new("重做")).clicked() && self.store.redo() {
@@ -610,7 +690,7 @@ impl eframe::App for App {
                 });
             });
             if self.st.port_busy {
-                ui.colored_label(ui.visuals().error_fg_color, "另一个伴随程序正在运行，收不到游戏的消息。请先关掉它（start.cmd 的黑窗口，或另一个本程序）。");
+                ui.colored_label(ui.visuals().error_fg_color, "请关闭其他伴随程序实例，腾出游戏连接。");
             }
             if self.st.stopped {
                 ui.colored_label(ui.visuals().error_fg_color, "后台已停止，触感不会工作。请重新打开本程序。");
@@ -625,29 +705,43 @@ impl eframe::App for App {
                 } else if let Some((s, _)) = self.note.as_ref().filter(|n| n.1.elapsed().as_secs() < 6) {
                     ui.label(s);
                 } else {
-                    ui.weak(if self.store.dirty() { "正在保存…" } else { "改动立即生效，并自动保存到 companion.cfg" });
+                    ui.weak(if self.store.dirty() { "正在保存…" } else { "设置已保存" });
                 }
             });
             ui.add_space(2.0);
         });
-        egui::Panel::left("pages").resizable(false).exact_size(104.0).show(ui, |ui| {
-            ui.add_space(6.0);
-            for (p, name) in PAGES {
-                if *p == Page::Other && !self.cfg.effects.iter().any(|e| names::group(&e.label, e.pattern) == Some(Page::Other)) {
-                    continue;
+        egui::Panel::left("pages").resizable(false).exact_size(144.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("navigation").auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let mut group = "";
+                for (p, name) in PAGES {
+                    if *p == Page::Other && !self.cfg.effects.iter().any(|e| names::group(&e.label, e.pattern) == Some(Page::Other)) {
+                        continue;
+                    }
+                    if p.section() != group {
+                        group = p.section();
+                        ui.add_space(9.0);
+                        ui.label(RichText::new(group).small().weak());
+                    }
+                    let button = egui::Button::selectable(self.page == *p, *name);
+                    if ui.add_sized([ui.available_width(), 29.0], button).clicked() {
+                        self.page = *p;
+                    }
                 }
-                if ui.add_sized([ui.available_width(), 28.0], egui::Button::selectable(self.page == *p, *name)).clicked() {
-                    self.page = *p;
-                }
-            }
+            });
         });
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(16.0)).show(ui, |ui| {
+            ui.label(RichText::new(self.page.title()).size(26.0).strong());
             if self.page == Page::Tools {
+                ui.add_space(4.0);
                 self.tool_filters(ui);
                 ui.separator();
             }
+            ui.add_space(6.0);
             let family = if self.page == Page::Tools { self.tool_family } else { None };
             egui::ScrollArea::vertical().id_salt(("page", self.page as u8, family)).auto_shrink([false, false]).show(ui, |ui| match self.page {
+                Page::Home => self.home(ui),
                 Page::Triggers => self.triggers(ui),
                 Page::Speaker => self.speaker(ui),
                 Page::Presets => self.presets(ui),

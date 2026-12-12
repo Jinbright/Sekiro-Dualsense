@@ -4,6 +4,7 @@
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
+    Home,
     Combat,
     Tools,
     Items,
@@ -16,8 +17,9 @@ pub enum Page {
 }
 
 pub const PAGES: &[(Page, &str)] = &[
+    (Page::Home, "游玩"),
     (Page::Combat, "战斗"),
-    (Page::Tools, "工具"),
+    (Page::Tools, "忍义手"),
     (Page::Items, "道具"),
     (Page::Moves, "移动"),
     (Page::Other, "其他"),
@@ -25,6 +27,27 @@ pub const PAGES: &[(Page, &str)] = &[
     (Page::Speaker, "扬声器"),
     (Page::Presets, "预设"),
     (Page::Live, "实时状态"),
+];
+
+impl Page {
+    pub fn title(self) -> &'static str {
+        PAGES.iter().find(|&&(page, _)| page == self).map_or("设置", |&(_, title)| title)
+    }
+
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Home => "",
+            Self::Combat | Self::Tools | Self::Items | Self::Moves | Self::Other => "触感",
+            Self::Triggers | Self::Speaker => "设备",
+            Self::Presets | Self::Live => "管理",
+        }
+    }
+}
+
+pub const COMBAT_GROUPS: &[(&str, &[&str])] = &[
+    ("攻防", &["弹刀", "格挡", "砍中", "被防住", "被敌人弹开", "看破", "闪避"]),
+    ("忍杀", &["忍杀·刺入", "忍杀·落下刺入", "忍杀·拔刀", "忍杀·终结"]),
+    ("忍杀忍术", &["血烟术·施术", "傀儡术·施术", "血刀术·施术"]),
 ];
 
 pub const TOOL_FAMILIES: &[(&str, &[&str])] = &[
@@ -255,6 +278,17 @@ mod tests {
         assert!(c.effects.iter().filter(|e| group(&e.label, e.pattern).is_some()).all(|e| order(&e.label) < n));
         assert_eq!(group("我自己加的", 5), Some(Page::Other));
         assert_eq!(group("忍杀·起手", 5), Some(Page::Other), "given a waveform it becomes a real effect");
+    }
+
+    #[test]
+    fn combat_groups_show_each_combat_effect_once() {
+        let config = Config::parse(DEFAULT);
+        let mut expected: Vec<_> = config.effects.iter().filter(|e| group(&e.label, e.pattern) == Some(Page::Combat))
+            .map(|e| e.label.as_str()).collect();
+        let mut actual: Vec<_> = COMBAT_GROUPS.iter().flat_map(|(_, labels)| labels.iter().copied()).collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     #[test]

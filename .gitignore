@@ -1,6 +1,7 @@
 # Build output
 /target/
 /dist/
+/dist-play/
 *.pdb
 
 # Machine-specific Cargo settings (short target dir, offline mode)

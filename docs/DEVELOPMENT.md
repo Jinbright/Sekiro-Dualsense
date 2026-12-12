@@ -4,6 +4,8 @@
 
 需要 Rust（MSVC 工具链）和 Visual Studio 2022 生成工具。
 
+普通游玩目录使用 `powershell -ExecutionPolicy Bypass -File build.ps1 -Play` 生成，输出到 `dist-play`。开发和录音工具包使用下方命令，输出到 `dist`。
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
@@ -48,7 +50,7 @@ probe record / rank     录制并挑选游戏弹刀声（仅供自己使用）
 
 ## 采样与验证
 
-标准伴随程序生成 `session.tsv`。它记录游戏音效、动作标记、装备状态、手柄按键变化和玩家攻击接触变化。对照 [事件表](EVENTS.md) 查找触发条件。
+需要会话日志时使用 `Sekiro-Dualsense.exe --log-session`，会在程序旁生成 `session.tsv`。它记录游戏音效、动作标记、装备状态、手柄按键变化和玩家攻击接触变化。对照[事件表](EVENTS.md)查找触发条件。当前基线与待补场景见[后续验证](TESTING.md)。
 伴随程序捕获的 Rust 异常会写入程序旁的 `crash.log`。该文件可能含有本机路径，应留在本地。
 
 需要对照底层动画或接触标记时，可用短 `CARGO_TARGET_DIR` 构建诊断 DLL：
@@ -98,6 +100,6 @@ cargo run --locked --release -p selftest -- "C:\Games\Sekiro" (Resolve-Path .\di
 
 ## 还没做
 
-- 蓝牙、左右方位、地面材质区分
+- 蓝牙、未标定步态的左右脚和地面材质区分
 - 用读内存做更多触感（受击、异常状态、架势等，地址见 [MEMORY.md](MEMORY.md)）
 - 自动启动
