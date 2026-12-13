@@ -84,6 +84,10 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读
 
 伴随程序使用音效事件、装备及道具编号、动画和纸人变化识别动作。已验证的音效见 [docs/EVENTS.md](docs/EVENTS.md)，忍义手覆盖范围见 [docs/PROSTHETICS.md](docs/PROSTHETICS.md)。
 
+## 参与开发
+
+请先阅读[后续开发指南](docs/DEVELOPMENT_GUIDE.md)，确认当前版本目标、工作顺序和验收条件。提交改动前请对照[贡献规范](CONTRIBUTING.md)和[待测场景](docs/TESTING.md)。
+
 ## 已知限制
 
 - 只支持 USB、只测过游戏 1.06。
@@ -107,4 +111,4 @@ Version 0.5.6 routes recognized footsteps to the matching grip, refines action-b
 
 Download and extract the Windows play archive from [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases). Copy `game/xinput1_3.dll` next to `sekiro.exe`, then start `Sekiro-Dualsense.exe` before launching the game. The development build also provides the command-line companion and recording tools. See [development instructions](docs/DEVELOPMENT.md) and the [event reference](docs/EVENTS.md).
 
-Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Before contributing, check the [development roadmap and acceptance criteria](docs/DEVELOPMENT_GUIDE.md) and the [contribution guidelines](CONTRIBUTING.md).

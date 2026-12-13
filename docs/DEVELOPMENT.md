@@ -1,5 +1,7 @@
 # 开发 / Development
 
+开始工作前先看[后续开发指南](DEVELOPMENT_GUIDE.md)的当前阶段、版本范围和验收要求。本文说明实现与操作，提交前对照[贡献规范](../CONTRIBUTING.md#合入前检查)。
+
 ## 编译
 
 需要 Rust（MSVC 工具链）和 Visual Studio 2022 生成工具。
@@ -13,7 +15,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 会编译、跑单元测试，并把成品放进 `dist\`。`link.exe` 有 260 字符路径限制，所以脚本默认把编译目录放在
 `%TEMP%\sds-build`；也可以自己设 `CARGO_TARGET_DIR` 到一个短路径。首次编译需要联网下载依赖（`windows`，以及界面用的 `eframe` / `egui`）。
 
-脚本也会在仓库根目录生成 `sekiro-dualsense-<版本>-win64.zip`。公开发布使用脚本生成的 ZIP，其中包含标准 DLL、程序、文档和许可证。
+两种构建在仓库根目录生成不同的 ZIP。默认构建生成开发包 `sekiro-dualsense-<版本>-win64.zip`。公开发布使用 `-Play` 生成的 `sekiro-dualsense-<版本>-play-win64.zip`，只含 `Sekiro-Dualsense.exe`、`game/xinput1_3.dll`、游玩说明 `README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 和 `THIRD_PARTY_LICENSES.txt`。
 
 ## 结构
 
@@ -89,7 +91,7 @@ cargo run --locked --release -p selftest -- "C:\Games\Sekiro" (Resolve-Path .\di
 2. 在 `probe/src/default.cfg` 加一段 `[effect:...]`，写好 `event`、`pattern`、`strength`。旧用户的设置文件会自动补上
    新的一段，不会改动他们调过的值。
 3. 在 `ui/src/names.rs` 登记波形的显示名和反馈的页面。忍义手反馈要加入对应的 `TOOL_FAMILIES` 条目。
-4. 运行 `cargo test --locked --workspace`。修改诊断采样时再运行 `cargo test --locked -p logger --features memlog`。
+4. 运行 `cargo test --locked --release --workspace`。修改诊断采样时再运行 `cargo test --locked -p logger --features memlog`。
 
 马达响应（加速度计实测，仅约 110 Hz 以下可信）：60–70 Hz 最强，150 Hz 约为峰值的三成，200 Hz 以上很弱，
 所以需要"有力"的触感要把主要能量放在低频。
@@ -98,8 +100,6 @@ cargo run --locked --release -p selftest -- "C:\Games\Sekiro" (Resolve-Path .\di
 
 同一台电脑的两次 `probe latdiag` 采样，从触发到手柄产生可测震动约为 **68 ms** 和 **104 ms**，其中手柄侧约 50 ms。两次采样之间有多项环境变化，差异的具体成因未单独验证。
 
-## 还没做
+## 继续开发
 
-- 蓝牙、未标定步态的左右脚和地面材质区分
-- 用读内存做更多触感（受击、异常状态、架势等，地址见 [MEMORY.md](MEMORY.md)）
-- 自动启动
+[后续开发指南](DEVELOPMENT_GUIDE.md)维护版本顺序与边界。[测试记录](TESTING.md)维护回归对照与待补样本。[内存调研](MEMORY.md)中的候选地址经验证后才能用于正式判据。

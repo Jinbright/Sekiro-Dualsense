@@ -61,8 +61,8 @@ if ($Play) {
     New-Item -ItemType Directory -Force $cand, $docs | Out-Null
     Copy-Item (Join-Path $rel 'probe.exe') (Join-Path $out 'companion.exe')
     Copy-Item (Join-Path $rel 'probe.exe') (Join-Path $out 'probe.exe')
-    Copy-Item 'README.md', 'CHANGELOG.md' $out
-    Copy-Item 'docs\DEVELOPMENT.md', 'docs\EVENTS.md', 'docs\MEMORY.md', 'docs\PROSTHETICS.md', 'docs\TESTING.md' $docs
+    Copy-Item 'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md' $out
+    Copy-Item 'docs\DEVELOPMENT.md', 'docs\DEVELOPMENT_GUIDE.md', 'docs\EVENTS.md', 'docs\MEMORY.md', 'docs\PROSTHETICS.md', 'docs\TESTING.md' $docs
     Copy-Item 'tools\record-sound.cmd' $out
     $start = @'
 @echo off
