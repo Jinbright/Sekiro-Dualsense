@@ -63,6 +63,7 @@
 - 正式版工具逐条复核三份历史样本和本次实测，合计 13,253 条判定均配对，未发现已记录字段的差异。旧日志缺失的计划参数不计入比较。
 - 从游玩包解压 DLL 后无声自检，捕获 1,000 次启动，返回值与原调用一致，XInput 转发检查通过。ZIP 通过六文件清单校验。
 - `sekiro-dualsense-0.5.7-play-win64.zip` 的 SHA-256 为 `da560c57c67bd3ff7e24f971792d5f1f803f044a0cb43c9f92eceb580eb4b7c2`。
+- 发布提交 [`a2b58f1`](https://github.com/Jinbright/Sekiro-Dualsense/commit/a2b58f1ff68083031e22f7a27eb17995eec3d23b) 已通过 [GitHub Windows 构建和回归测试](https://github.com/Jinbright/Sekiro-Dualsense/actions/runs/49088716806)。从 [v0.5.7 发布页](https://github.com/Jinbright/Sekiro-Dualsense/releases/tag/v0.5.7) 重新下载的 ZIP 为 3,227,809 字节，文件清单与 SHA-256 均与本地游玩包一致。
 
 ## 后续验证
 
