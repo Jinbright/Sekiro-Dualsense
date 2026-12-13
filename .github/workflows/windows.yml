@@ -1,0 +1,30 @@
+name: Windows build and regression tests
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select stable MSVC Rust
+        shell: pwsh
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Build and test the standard play archive
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+        run: |
+          ./build.ps1 -Play
+          ./tools/check-play.ps1
+      - name: Test diagnostic sampling separately
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+        run: cargo test --locked --release -p logger --features memlog

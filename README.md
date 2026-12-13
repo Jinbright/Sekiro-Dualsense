@@ -6,7 +6,9 @@
 > 非官方、粉丝制作的 mod，与 FromSoftware、Activision、Sony 没有任何关系，相关商标归各自所有者。
 > 本仓库**不包含任何游戏文件或游戏音频**。
 
-**当前版本为 0.5.6。** 实机测试覆盖 Windows、游戏 1.06 和 USB 有线 DualSense。[更新记录](CHANGELOG.md)
+**[下载 0.5.7 游玩包](https://github.com/Jinbright/Sekiro-Dualsense/releases/download/v0.5.7/sekiro-dualsense-0.5.7-play-win64.zip)** · Windows 10/11 64 位 · 游戏 1.06 · USB 有线 DualSense
+
+0.5.7 改进了手柄重连和设置备份，默认关闭游戏端详细日志。实时与离线回放共用触感判定，保留 0.5.6 的默认手感。[更新记录](CHANGELOG.md) · [测试记录](docs/TESTING.md)
 
 ## 功能
 
@@ -33,12 +35,12 @@
 ## 安装
 
 1. 从 [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases) 下载并解压，或用 `build.ps1 -Play` 生成 `dist-play` 游玩目录。构建方式见[开发](docs/DEVELOPMENT.md)。
-2. 把 `game\xinput1_3.dll` 复制到 `sekiro.exe` 所在的文件夹。
+2. 把 `game\xinput1_3.dll` 复制到 `sekiro.exe` 所在的文件夹。如果已有同名 DLL，先备份。
 3. 每次玩之前先打开 `Sekiro-Dualsense.exe`，确认「游玩」页的连接状态，再启动游戏。游玩期间窗口可以最小化。
 
-**升级旧版**时关闭游戏和伴随程序，替换游戏目录里的 DLL，把旧版程序旁的 `companion.cfg`、`presets` 和自备录音复制到新版对应位置。
+**升级旧版**时关闭游戏和伴随程序，保留旧目录，将新版解压到新目录并替换游戏目录里的 DLL。把旧版程序旁的 `companion.cfg`、`presets` 和自备录音目录 `assets/candidates` 复制到新版对应位置。需要回退时，恢复旧版程序及其配套 DLL。
 
-**卸载**时删除游戏目录中由本模组安装的 `xinput1_3.dll`。如果安装前备份了其他模组的同名 DLL，可以恢复那份备份。游戏目录里的 `sekiro_probe.tsv` 是本地日志，可一并移除。
+**卸载**时删除游戏目录中由本模组安装的 `xinput1_3.dll`。如果安装前备份了其他模组的同名 DLL，可以恢复那份备份。游戏目录里的 `sekiro_probe.tsv` 是本地日志，可一并移除。从 0.5.7 起默认关闭这份日志，临时采样见[开发手册](docs/DEVELOPMENT.md#游戏端日志)。
 
 如果退出游戏后扳机还有阻力，关闭伴随程序。也可使用开发包里的 `probe.exe triggers off`。
 
@@ -92,6 +94,7 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读
 
 - 只支持 USB、只测过游戏 1.06。
 - 受击沿用游戏原版震动。
+- 跳跃落地前后点按回声口哨可能漏震。已记录两次缺少起手标记的样本，具体原因待查。
 - 常见走路、跑步和冲刺的脚步按落脚侧震动。动画未能确认时两侧轻震，旧 DLL 沿用左右交替。
 - 部分动作靠纸人消耗确认发动。锁定纸人数量可能影响这些动作的识别。各家族与变体的反馈见 [忍义手对照](docs/PROSTHETICS.md)。
 - "能用时才有阻力"要只读地读取游戏内存，只认 1.06 这一个 `sekiro.exe`，其他版本自动退回常驻阻力。开局纸人就是 0 时会保留阻力。
@@ -107,7 +110,7 @@ sekiro.exe ── FMOD 音效事件 ──> xinput1_3.dll（只挂 FMOD、只读
 
 An unofficial, fan-made mod that gives *Sekiro: Shadows Die Twice* (PC) real DualSense **haptics**, **adaptive triggers** and a **controller-speaker** deflect sound. Wired USB only, tested on game version 1.06 with one PC and one controller. Contains no game files or game audio.
 
-Version 0.5.6 routes recognized footsteps to the matching grip, refines action-based haptics for deathblows and prosthetics, and adds a Play dashboard for connection status, overall strength, and footsteps.
+Version 0.5.7 improves USB reconnection, backs up settings before migration, and makes detailed game-side logs optional. Live haptics and replay now share the same decision logic. The default effects and priorities are unchanged. A short Mountain Echo whistle near landing can still miss its haptic effect.
 
 Download and extract the Windows play archive from [Releases](https://github.com/Jinbright/Sekiro-Dualsense/releases). Copy `game/xinput1_3.dll` next to `sekiro.exe`, then start `Sekiro-Dualsense.exe` before launching the game. The development build also provides the command-line companion and recording tools. See [development instructions](docs/DEVELOPMENT.md) and the [event reference](docs/EVENTS.md).
 

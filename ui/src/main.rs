@@ -64,15 +64,15 @@ fn main() {
     let dir = exe_dir();
     log_panics(dir.join("crash.log"));
     // Creates companion.cfg, or adds the sections a new version brings, before anyone reads it.
-    let path = probe::config::Config::load().path;
-    if let Err(e) = std::fs::read_to_string(&path) {
-        tell(&format!("打不开设置文件：
-{}
-
-{e}
-
-请把整个文件夹放到可以写入的地方（不要放在 Program Files 里）再打开。", path.display()));
-        return;
+    let path = probe::config::Config::default_path();
+    if let Err(e) = probe::config::Config::prepare(&path) {
+        let usable = std::fs::read_to_string(&path).is_ok_and(|text| !text.trim().is_empty());
+        let action = if usable { "本次沿用原设置。请检查文件夹是否可写。" }
+            else { "请检查文件和文件夹权限。如有 companion.cfg.bak，可用它恢复设置。" };
+        tell(&format!("无法创建或更新设置文件\n{}\n\n{e}\n\n{action}", path.display()));
+        if !usable {
+            return;
+        }
     }
     let args: Vec<String> = std::env::args().collect();
     let log = (args.iter().any(|arg| arg == "--log-session")

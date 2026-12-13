@@ -11,11 +11,12 @@
 //!    can the grapple and the prosthetic tool be used right now (state.rs).
 //!
 //! It never changes what the game does: every hook calls the original.
-//! Log: sekiro_probe.tsv next to this DLL. Deleting the DLL undoes everything.
+//! Detailed event logging is opt-in and independent of the forwarding worker.
 
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc)]
 
 mod deathblow;
+mod diagnostics;
 mod gamemem;
 mod hook;
 #[cfg(feature = "memlog")]
@@ -25,8 +26,6 @@ mod sha256;
 mod state;
 
 use std::ffi::{c_char, c_void};
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -274,7 +273,7 @@ unsafe fn install() -> Vec<String> {
     notes
 }
 
-// ---------------------------------------------------------------- log thread
+// ---------------------------------------------------------------- event forwarding
 
 fn dll_dir() -> std::path::PathBuf {
     let mut b = [0u16; 1024];
@@ -289,19 +288,9 @@ fn txt(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..n]).into_owned()
 }
 
-fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
-    let file = File::create(dll_dir().join("sekiro_probe.tsv")).or_else(|_| File::create(std::env::temp_dir().join("sekiro_probe.tsv")));
-    let Ok(file) = file else { return };
-    let mut w = BufWriter::new(file);
-    let mut fq = 0;
-    unsafe { QueryPerformanceFrequency(&mut fq) };
+fn forward(rx: Receiver<Rec>, notes: Vec<String>) {
+    let fq = qpf() as i64;
     let t0 = T0.load(SeqCst);
-    let ms = move |t: i64| (t - t0) as f64 * 1000.0 / fq as f64;
-    for n in &notes {
-        let _ = writeln!(w, "# {n}");
-    }
-    // Absolute clock, so the companion's log can be merged with this one.
-    let _ = writeln!(w, "# t0_qpc={t0} qpf={fq}");
     // Steam hooks HID inside the game, so the pad is invisible here. The companion process
     // (probe serve) owns the controller; this side only sends it loopback datagrams.
     let sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
@@ -313,17 +302,16 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
             let _ = s.send_to(line.as_bytes(), COMPANION);
         }
     };
+    let log = diagnostics::Diagnostics::spawn(notes, t0, fq, SELFTEST.load(SeqCst));
+    forward_events(rx, send, log, t0, fq);
+}
+
+fn forward_events(rx: Receiver<Rec>, mut send: impl FnMut(String), mut log: diagnostics::Diagnostics, t0: i64, fq: i64) {
+    let ms = move |t: i64| (t - t0) as f64 * 1000.0 / fq as f64;
     let t_start = std::time::Instant::now();
     let game = gamemem::Game { m: gamemem::ThisProcess, base: gamemem::exe_base() };
-    let mut last_flush = std::time::Instant::now();
     let mut diag = false;
-    let _ = writeln!(w, "ms\tkind\tname\tgroup\tcategory\tdx\tdy\tdz\tside\tdetail");
     loop {
-        // Keep the file current even when events never pause, so a crash loses at most a second.
-        if last_flush.elapsed().as_millis() > 1000 {
-            let _ = w.flush();
-            last_flush = std::time::Instant::now();
-        }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Rec::Start { t, tid, ev, res, name, group, cat, pos, lis, fwd }) => {
                 let name = txt(&name);
@@ -347,32 +335,31 @@ fn writer(rx: Receiver<Rec>, notes: Vec<String>) {
                     }
                     None => ("\t\t".into(), String::new()),
                 };
-                let _ = writeln!(w, "{:.2}\tSTART\t{name}\t{}\t{}\t{d}\t{side}\tres={res} tid={tid} ev={ev:x}{routing}", ms(t), txt(&group), txt(&cat));
                 let dist = pos.map(|p| (0..3).map(|i| (p.0[i] - lis.0[i]).powi(2)).sum::<f32>().sqrt()).unwrap_or(0.0);
                 let pan = side.parse::<f32>().unwrap_or(0.0);
                 let foot = step.map_or("", movement::Footstep::side);
                 send(format!("S\t{t}\t{cue}\t{dist:.2}\t{pan:.2}\t{foot}"));
+                log.record(format!("{:.2}\tSTART\t{name}\t{}\t{}\t{d}\t{side}\tres={res} tid={tid} ev={ev:x}{routing}", ms(t), txt(&group), txt(&cat)));
             }
             Ok(Rec::Stop { t, ev, immediate }) => {
-                let _ = writeln!(w, "{:.2}\tSTOP\t\t\t\t\t\t\t\tev={ev:x} imm={immediate}", ms(t));
+                log.record(format!("{:.2}\tSTOP\t\t\t\t\t\t\t\tev={ev:x} imm={immediate}", ms(t)));
             }
             Ok(Rec::Rumble { t, user, l, r }) => {
-                let _ = writeln!(w, "{:.2}\tRUMBLE\t\t\t\t\t\t\t\tuser={user} low={l} high={r}", ms(t));
+                log.record(format!("{:.2}\tRUMBLE\t\t\t\t\t\t\t\tuser={user} low={l} high={r}", ms(t)));
             }
             Ok(Rec::Pad { t, buttons, lt, rt }) => {
-                let _ = writeln!(w, "{:.2}\tPAD\t\t\t\t\t\t\t\tbuttons={buttons:04X} lt={lt} rt={rt}", ms(t));
+                log.record(format!("{:.2}\tPAD\t\t\t\t\t\t\t\tbuttons={buttons:04X} lt={lt} rt={rt}", ms(t)));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if t_start.elapsed().as_secs() > 20 && !diag {
                     diag = true;
                     let e = px_GetState as *const () as *const u8;
                     let b: Vec<String> = (0..8).map(|i| unsafe { format!("{:02X}", *e.add(i)) }).collect();
-                    let _ = writeln!(w, "# px_GetState entry bytes {} calls {}", b.join(" "), GETSTATE_CALLS.load(Relaxed));
+                    log.record(format!("# px_GetState entry bytes {} calls {}", b.join(" "), GETSTATE_CALLS.load(Relaxed)));
                 }
-                let _ = w.flush();
                 let d = DROPPED.swap(0, Relaxed);
                 if d > 0 {
-                    let _ = writeln!(w, "# dropped {d} records");
+                    log.record(format!("# dropped {d} records"));
                 }
             }
             Err(_) => break,
@@ -511,8 +498,10 @@ fn exe_name() -> String {
     s.rsplit('\\').next().unwrap_or("").to_string()
 }
 
+/// # Safety
+/// Called by the Windows loader with this DLL's valid module handle.
 #[no_mangle]
-pub extern "system" fn DllMain(h: HMODULE, reason: u32, _: *mut c_void) -> BOOL {
+pub unsafe extern "system" fn DllMain(h: HMODULE, reason: u32, _: *mut c_void) -> BOOL {
     if reason == 1 {
         let _ = catch_unwind(|| unsafe {
             DisableThreadLibraryCalls(h);
@@ -529,7 +518,7 @@ pub extern "system" fn DllMain(h: HMODULE, reason: u32, _: *mut c_void) -> BOOL 
                     let (tx, rx) = sync_channel(65536);
                     let _ = TX.set(tx);
                     // The thread only starts running after the loader lock is released.
-                    let _ = std::thread::Builder::new().name("probe-log".into()).spawn(move || writer(rx, notes));
+                    let _ = std::thread::Builder::new().name("event-forward".into()).spawn(move || forward(rx, notes));
                     state::start(COMPANION);
                     #[cfg(feature = "memlog")]
                     memlog::start(dll_dir(), T0.load(SeqCst));

@@ -192,10 +192,8 @@ fn main() -> Result<()> {
         Some("conflict") => cmd_conflict(),
         Some("feel") => cmd_feel(),
         Some("serve") => serve::run(),
-        Some("replay") => {
-            serve::replay();
-            Ok(())
-        }
+        Some("replay") => serve::replay().map_err(|err| windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL, format!("replay: {err}"))),
         Some("fake") => cmd_fake(),
         Some("listen") => cmd_listen(),
         Some("extract") => cmd_extract(),
@@ -219,7 +217,8 @@ fn main() -> Result<()> {
         Some("steammode") => cmd_steammode(),
         _ => {
             println!("usage: companion serve <log> <seconds>   run the mod
-       probe info|feel|energy|sweep|latency|latdiag|replay|pulse|triggers|record|rank  (see docs/DEVELOPMENT.md)");
+       probe replay <session.tsv> [--config companion.cfg] [--compare playback.tsv]
+       probe info|feel|energy|sweep|latency|latdiag|pulse|triggers|record|rank  (see docs/DEVELOPMENT.md)");
             Ok(())
         }
     }

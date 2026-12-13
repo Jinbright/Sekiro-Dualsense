@@ -16,6 +16,8 @@
 *.wav
 *.tsv
 *.qpc.tsv
+sekiro_probe.enable
+sekiro_probe.dump
 *.out
 crash.log
 

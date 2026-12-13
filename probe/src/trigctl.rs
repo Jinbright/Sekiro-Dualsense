@@ -81,6 +81,9 @@ impl TriggerCtl {
     pub fn forget(&self) {
         let mut s = self.st.lock().unwrap();
         s.current = [None; 2];
+        s.kick = [None; 2];
+        s.try_until = [0; 2];
+        s.pulled = [false; 2];
     }
 
     /// [right, left]
@@ -245,6 +248,20 @@ mod tests {
         assert_eq!(c.update([0, 0], 100), [None, Some(OFF)]);
         c.forget();
         assert_eq!(c.update([0, 0], 101), [Some(OFF), Some(OFF)], "a reconnected pad is told again");
+    }
+
+    #[test]
+    fn reconnect_reasserts_ready_state_without_replaying_a_preview_or_kick() {
+        let c = ctl(When::Ready);
+        c.set_ready([Ready::No, Ready::Yes]);
+        c.try_until(true, 200);
+        let k = vibration(2, 5, 40);
+        c.kick(true, k, 100);
+        assert_eq!(c.update([0, 0], 10)[0], Some(k));
+        c.forget();
+        assert_eq!(c.update([0, 0], 20), [Some(OFF), Some(weapon(2, 6, 4))]);
+        c.game_active.store(false, SeqCst);
+        assert_eq!(c.update([0, 0], 21), [None, Some(OFF)]);
     }
 
     #[test]

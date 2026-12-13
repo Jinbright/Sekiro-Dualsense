@@ -5,7 +5,7 @@
 
 use crate::audio;
 use crate::trigctl::When;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -166,6 +166,10 @@ pub(crate) const RETIRED_FLAME_HIT: &str = "吹火筒·命中";
 /// Default `[effect:...]` / `[trigger:...]` sections, with the comment lines above them, that the
 /// file does not have yet. Everything the user already has is left alone.
 fn missing_sections(have: &str) -> String {
+    let headers: std::collections::HashSet<_> = have.lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim_start_matches('\u{feff}').trim())
+        .filter(|line| line.starts_with('['))
+        .collect();
     let mut out = String::new();
     let mut pending = String::new();
     let mut cur = String::new();
@@ -176,7 +180,7 @@ fn missing_sections(have: &str) -> String {
             if keep {
                 out.push_str(&cur);
             }
-            keep = !have.contains(line.trim());
+            keep = !headers.contains(line.trim());
             cur = format!("{pending}{line}\n");
             pending.clear();
         } else if !cur.is_empty() {
@@ -232,22 +236,37 @@ impl Config {
         c
     }
 
+    /// Back up only when appending sections. A failed backup leaves the old file intact.
+    pub fn prepare(path: &Path) -> std::io::Result<()> {
+        use crate::cfgfile::save_atomic;
+        let have = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return save_atomic(path, DEFAULT),
+            Err(e) => return Err(e),
+        };
+        let mut add = missing_sections(&have);
+        if add.is_empty() {
+            return Ok(());
+        }
+        if have.trim().is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty configuration"));
+        }
+        let eol = if have.contains("\r\n") { "\r\n" } else { "\n" };
+        if eol == "\r\n" {
+            add = add.replace('\n', eol);
+        }
+        save_atomic(&path.with_extension("cfg.bak"), &have)?;
+        if std::fs::read_to_string(path)? != have {
+            return Err(std::io::Error::other("configuration changed during upgrade"));
+        }
+        let separator = if have.ends_with('\n') { "" } else { eol };
+        save_atomic(path, &format!("{have}{separator}{eol}{add}"))
+    }
+
     pub fn load() -> Config {
         let path = Config::default_path();
-        // New sections shipped with an update are appended; the user's own values are never changed.
-        match std::fs::read_to_string(&path) {
-            Ok(have) => {
-                let add = missing_sections(&have);
-                if !add.is_empty() {
-                    let _ = std::fs::write(&path, format!("{}\n\n{add}", have.trim_end()));
-                }
-            }
-            Err(_) => {
-                // Only when there is none: a file that merely cannot be read right now is left alone.
-                if !path.exists() {
-                    let _ = std::fs::write(&path, DEFAULT);
-                }
-            }
+        if let Err(error) = Self::prepare(&path) {
+            eprintln!("Could not update companion.cfg: {error}");
         }
         let mut c = Config::empty(path);
         c.reload();
@@ -266,6 +285,9 @@ impl Config {
             return false;
         }
         let Ok(text) = std::fs::read_to_string(&self.path) else { return false };
+        if text.trim().is_empty() {
+            return false;
+        }
         self.seen = stamp;
         self.apply(&text);
         true
@@ -443,6 +465,44 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_is_atomic_recoverable_and_idempotent() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("sds-migrate-{}-{}", std::process::id(), crate::qpc()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("companion.cfg");
+        let backup = dir.join("companion.cfg.bak");
+        Config::prepare(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT);
+        assert!(!backup.exists());
+        let old = "# [effect:脚步]\r\n[general]\r\nmaster = 1.55\r\ncustom = a  \r\n[effect:弹刀] # keep\r\nstrength = 2.1  ";
+        fs::write(&path, old).unwrap();
+        // A path conflict prevents the backup and must prevent the migration too.
+        fs::create_dir(&backup).unwrap();
+        assert!(Config::prepare(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir(&backup).unwrap();
+        Config::prepare(&path).unwrap();
+        let new = fs::read_to_string(&path).unwrap();
+        assert!(new.starts_with(old));
+        assert!(new.contains("\r\n[effect:脚步]\r\n"));
+        assert_eq!(new.matches("[effect:弹刀]").count(), 1);
+        assert_eq!(Config::parse(&new).master, 1.55);
+        Config::prepare(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), new);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), old);
+        for incomplete in [&b"  "[..], &[0xffu8, 0xfe]] {
+            fs::write(&path, incomplete).unwrap();
+            assert!(Config::prepare(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), incomplete);
+            assert_eq!(fs::read_to_string(&backup).unwrap(), old);
+        }
+        fs::remove_file(backup).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn wildcard_events() {
